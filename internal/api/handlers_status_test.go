@@ -7,18 +7,21 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/crypto"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/database"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/multiuser"
 	syncsvc "github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync"
+	statepkg "github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync/state"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,6 +33,11 @@ type statusServiceFixture struct {
 }
 
 func newStatusServiceFixture(t *testing.T, hardcoverURL string) *statusServiceFixture {
+	t.Helper()
+	return newStatusServiceFixtureWithConfig(t, hardcoverURL, nil)
+}
+
+func newStatusServiceFixtureWithConfig(t *testing.T, hardcoverURL string, configure func(*config.Config)) *statusServiceFixture {
 	t.Helper()
 	logger.ForceSetup(logger.Config{Level: "error", Format: logger.FormatJSON, Output: io.Discard})
 
@@ -49,6 +57,9 @@ func newStatusServiceFixture(t *testing.T, hardcoverURL string) *statusServiceFi
 	cfg.RateLimit.Rate = time.Nanosecond
 	cfg.RateLimit.MaxConcurrent = 1
 	cfg.Hardcover.BaseURL = hardcoverURL
+	if configure != nil {
+		configure(cfg)
+	}
 	multiUser := multiuser.NewMultiUserService(repo, cfg, logger.Get())
 	t.Cleanup(func() {
 		require.NoError(t, multiUser.Shutdown(context.Background()))
@@ -164,7 +175,7 @@ func TestStartSyncReturnsControlledErrorForUnknownPublicProfile(t *testing.T) {
 
 func TestStartSyncReturnsErrorWhenProfileIsAlreadySyncing(t *testing.T) {
 	absServer := newLiveStatusAudiobookshelfServer([]map[string]interface{}{
-		statusBook("blocked-book", "Blocked Until Released", "Author"),
+		statusBookWithProgress("blocked-book", "Blocked Until Released", "Author"),
 	})
 	t.Cleanup(absServer.Server.Close)
 	hardcoverServer := newLiveStatusHardcoverServer()
@@ -274,7 +285,7 @@ func TestAggregateStatusAndRunDetailsShareCurrentRunIdentity(t *testing.T) {
 		{id: "profile-b", name: "B", title: "Missing B", author: "Author B"},
 	} {
 		fixture.createProfile(t, profile.id, profile.name, absServer.Server.URL, "hardcover-token")
-		absServer.books[profile.id] = statusBook(profile.id, profile.title, profile.author)
+		absServer.books[profile.id] = statusBookWithProgress(profile.id, profile.title, profile.author)
 	}
 
 	for _, profileID := range []string{"profile-a", "profile-b"} {
@@ -403,6 +414,185 @@ func TestCreateProfileValidatesIDs(t *testing.T) {
 	}
 }
 
+func TestUpdateProfileConfigPreservesOmittedFieldsAndRejectsNull(t *testing.T) {
+	fixture := newStatusServiceFixture(t, "http://hardcover.invalid")
+	const profileID = "audnexus-clear-profile"
+	require.NoError(t, fixture.repo.CreateProfile(
+		profileID,
+		"Audnex region profile",
+		"http://audiobookshelf.invalid",
+		"abs-token",
+		"hardcover-token",
+		database.SyncConfigData{
+			Incremental:        true,
+			SyncWantToRead:     true,
+			ProcessUnreadBooks: true,
+			SyncOwned:          true,
+			IncludeEbooks:      true,
+			DryRun:             true,
+			AudnexusRegion:     "jp",
+		},
+	))
+
+	handler := NewHandler(fixture.multiUser, logger.Get())
+	routes := http.NewServeMux()
+	routes.HandleFunc("PUT /api/profiles/{id}/config", handler.UpdateProfileConfig)
+	omittedRegionResponse := httptest.NewRecorder()
+	routes.ServeHTTP(omittedRegionResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"audiobookshelf_url":"http://updated.invalid"}`),
+	))
+	require.Equal(t, http.StatusOK, omittedRegionResponse.Code, omittedRegionResponse.Body.String())
+	profile, err := fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.Equal(t, "jp", profile.SyncConfig.AudnexusRegion, "omitted fields preserve the saved preference")
+
+	nullFields := []struct {
+		name    string
+		payload string
+	}{
+		{name: "incremental", payload: `{"sync_config":{"incremental":null}}`},
+		{name: "sync want to read", payload: `{"sync_config":{"sync_want_to_read":null}}`},
+		{name: "process unread books", payload: `{"sync_config":{"process_unread_books":null}}`},
+		{name: "sync owned", payload: `{"sync_config":{"sync_owned":null}}`},
+		{name: "include ebooks", payload: `{"sync_config":{"include_ebooks":null}}`},
+		{name: "dry run", payload: `{"sync_config":{"dry_run":null}}`},
+		{name: "Audnexus region", payload: `{"sync_config":{"audnexus_region":null}}`},
+	}
+	for _, test := range nullFields {
+		t.Run("reject null "+test.name, func(t *testing.T) {
+			var request UpdateProfileConfigRequest
+			err := json.Unmarshal([]byte(test.payload), &request)
+			require.ErrorContains(t, err, "cannot be null")
+
+			response := httptest.NewRecorder()
+			routes.ServeHTTP(response, httptest.NewRequest(
+				http.MethodPut,
+				"/api/profiles/"+profileID+"/config",
+				strings.NewReader(test.payload),
+			))
+			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+
+			profile, err := fixture.multiUser.GetProfile(profileID)
+			require.NoError(t, err)
+			require.NotNil(t, profile)
+			require.Equal(t, "http://updated.invalid", profile.AudiobookshelfURL)
+			require.Equal(t, "jp", profile.SyncConfig.AudnexusRegion)
+			require.True(t, profile.SyncConfig.DryRun)
+		})
+	}
+
+	response := httptest.NewRecorder()
+	routes.ServeHTTP(response, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"sync_config":{"audnexus_region":""}}`),
+	))
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+	profile, err = fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.Empty(t, profile.SyncConfig.AudnexusRegion)
+	require.True(t, profile.SyncConfig.Incremental)
+	require.True(t, profile.SyncConfig.SyncWantToRead)
+	require.True(t, profile.SyncConfig.ProcessUnreadBooks)
+	require.True(t, profile.SyncConfig.SyncOwned)
+	require.True(t, profile.SyncConfig.IncludeEbooks)
+	require.True(t, profile.SyncConfig.DryRun)
+	preferredRegion, supported := supportedAudnexPreference(profile.SyncConfig.AudnexusRegion)
+	require.True(t, supported)
+	require.Equal(t, "us", preferredRegion, "the next draft should use the default US preference")
+
+	falseFlagsResponse := httptest.NewRecorder()
+	routes.ServeHTTP(falseFlagsResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"sync_config":{"incremental":false,"sync_want_to_read":false,"process_unread_books":false,"sync_owned":false,"include_ebooks":false,"dry_run":false}}`),
+	))
+	require.Equal(t, http.StatusOK, falseFlagsResponse.Code, falseFlagsResponse.Body.String())
+	profile, err = fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.Incremental)
+	require.False(t, profile.SyncConfig.SyncWantToRead)
+	require.False(t, profile.SyncConfig.ProcessUnreadBooks)
+	require.False(t, profile.SyncConfig.SyncOwned)
+	require.False(t, profile.SyncConfig.IncludeEbooks)
+	require.False(t, profile.SyncConfig.DryRun)
+}
+
+func TestProfileAudiobookshelfURLValidationAtHTTPBoundary(t *testing.T) {
+	fixture := newStatusServiceFixtureWithConfig(t, "http://hardcover.invalid", func(cfg *config.Config) {
+		cfg.Audiobookshelf.NetworkTrust = audiobookshelf.NetworkTrustPublicOnly
+	})
+	handler := NewHandler(fixture.multiUser, logger.Get())
+	routes := http.NewServeMux()
+	routes.HandleFunc("POST /api/profiles", handler.CreateProfile)
+	routes.HandleFunc("PUT /api/profiles/{id}/config", handler.UpdateProfileConfig)
+
+	rejectedURLs := []struct {
+		name string
+		url  string
+	}{
+		{name: "HTTP under public_only", url: "http://audiobookshelf.example"},
+		{name: "unsupported scheme", url: "ftp://audiobookshelf.example"},
+		{name: "embedded credentials", url: "https://user:secret@audiobookshelf.example"},
+	}
+	for _, test := range rejectedURLs {
+		t.Run("create "+test.name, func(t *testing.T) {
+			profileID := "url-" + strings.ReplaceAll(test.name, " ", "-")
+			payload, err := json.Marshal(CreateProfileRequest{
+				ID:                  profileID,
+				Name:                "New profile",
+				AudiobookshelfURL:   test.url,
+				AudiobookshelfToken: "abs-token",
+				HardcoverToken:      "hardcover-token",
+			})
+			require.NoError(t, err)
+			response := httptest.NewRecorder()
+			routes.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/profiles", bytes.NewReader(payload)))
+			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), "audiobookshelf_url is invalid")
+			require.NotContains(t, response.Body.String(), "public_only")
+			created, err := fixture.multiUser.GetProfile(profileID)
+			require.NoError(t, err)
+			require.Nil(t, created)
+		})
+	}
+
+	createPayload, err := json.Marshal(CreateProfileRequest{
+		ID:                  "public-profile",
+		Name:                "Public profile",
+		AudiobookshelfURL:   "https://audiobookshelf.example/abs/",
+		AudiobookshelfToken: "abs-token",
+		HardcoverToken:      "hardcover-token",
+	})
+	require.NoError(t, err)
+	createResponse := httptest.NewRecorder()
+	routes.ServeHTTP(createResponse, httptest.NewRequest(http.MethodPost, "/api/profiles", bytes.NewReader(createPayload)))
+	require.Equal(t, http.StatusOK, createResponse.Code, createResponse.Body.String())
+	created, err := fixture.multiUser.GetProfile("public-profile")
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.Equal(t, "https://audiobookshelf.example/abs", created.AudiobookshelfURL)
+
+	updatePayload, err := json.Marshal(UpdateProfileConfigRequest{AudiobookshelfURL: "http://audiobookshelf.example"})
+	require.NoError(t, err)
+	updateResponse := httptest.NewRecorder()
+	routes.ServeHTTP(updateResponse, httptest.NewRequest(
+		http.MethodPut, "/api/profiles/public-profile/config", bytes.NewReader(updatePayload),
+	))
+	require.Equal(t, http.StatusBadRequest, updateResponse.Code, updateResponse.Body.String())
+	require.Contains(t, updateResponse.Body.String(), "audiobookshelf_url is invalid")
+	require.NotContains(t, updateResponse.Body.String(), "public_only")
+	unchanged, err := fixture.multiUser.GetProfile("public-profile")
+	require.NoError(t, err)
+	require.Equal(t, "https://audiobookshelf.example/abs", unchanged.AudiobookshelfURL)
+}
+
 func TestProfileStateFilenameValidationAtHTTPBoundary(t *testing.T) {
 	fixture := newStatusServiceFixture(t, "http://hardcover.invalid")
 	handler := NewHandler(fixture.multiUser, logger.Get())
@@ -494,9 +684,9 @@ func TestProfileStateFilenameValidationAtHTTPBoundary(t *testing.T) {
 
 func TestAggregateStatusAndRunDetailsExposeLiveAttentionOutcomes(t *testing.T) {
 	absServer := newLiveStatusAudiobookshelfServer([]map[string]interface{}{
-		statusBook("title-only-book", "Title Only", "Author One"),
-		statusBook("no-result-book", "No Result", "Author Two"),
-		statusBook("blocked-book", "Blocked Until Released", "Author Three"),
+		statusBookWithProgress("title-only-book", "Title Only", "Author One"),
+		statusBookWithProgress("no-result-book", "No Result", "Author Two"),
+		statusBookWithProgress("blocked-book", "Blocked Until Released", "Author Three"),
 	})
 	t.Cleanup(absServer.Server.Close)
 	hardcoverServer := newLiveStatusHardcoverServer()
@@ -621,7 +811,7 @@ func TestPublicStatusPublishesSecondLookupOutcomeBeforeEnrichment(t *testing.T) 
 		hardcoverServer.Server.Close()
 	})
 	profileID := "delayed-profile"
-	fixture.createProfile(t, profileID, "Delayed profile", absServer.Server.URL, "hardcover-token")
+	fixture.createEbookEnabledProfile(t, profileID, "Delayed profile", absServer.Server.URL, "hardcover-token")
 	accepted, err := fixture.multiUser.StartSyncWithAcceptedRun(profileID)
 	require.NoError(t, err)
 
@@ -658,7 +848,7 @@ func TestPublicStatusRunReplacementKeepsNewRunCurrent(t *testing.T) {
 		hardcoverServer.Server.Close()
 	})
 	profileID := "replacement-profile"
-	fixture.createProfile(t, profileID, "Replacement profile", absServer.Server.URL, "hardcover-token")
+	fixture.createEbookEnabledProfile(t, profileID, "Replacement profile", absServer.Server.URL, "hardcover-token")
 	_, err := fixture.multiUser.StartSyncWithAcceptedRun(profileID)
 	require.NoError(t, err)
 	select {
@@ -709,7 +899,7 @@ func TestPublicStatusRunReplacementKeepsNewRunCurrent(t *testing.T) {
 
 func TestRunDetailsExposeTechnicalTimeoutAsFailedOutcome(t *testing.T) {
 	absServer := newLiveStatusAudiobookshelfServer([]map[string]interface{}{
-		statusBook("timeout-book", "Timeout Candidate", "Timeout Author"),
+		statusBookWithProgress("timeout-book", "Timeout Candidate", "Timeout Author"),
 	})
 	t.Cleanup(absServer.Server.Close)
 	hardcoverServer := newTimeoutStatusHardcoverServer()
@@ -1005,13 +1195,40 @@ func statusBook(id, title, author string) map[string]interface{} {
 	}
 }
 
-func statusBookWithEnrichment(id, title, author string) map[string]interface{} {
+func statusBookWithProgress(id, title, author string) map[string]interface{} {
 	book := statusBook(id, title, author)
 	book["progress"] = map[string]interface{}{"currentTime": 40.0}
+	return book
+}
+
+func statusBookWithEnrichment(id, title, author string) map[string]interface{} {
+	book := statusBookWithProgress(id, title, author)
+	// This fixture uses an ebook for the persisted-ISBN and second-lookup
+	// contract exercised by its delayed enrichment test.
+	book["mediaType"] = "ebook"
 	metadata := book["media"].(map[string]interface{})["metadata"].(map[string]interface{})
 	metadata["isbn"] = "9780306406157"
 	metadata["publisher"] = "Delayed Publisher"
 	return book
+}
+
+// createEbookEnabledProfile mirrors statusServiceFixture.createProfile but also
+// enables IncludeEbooks, required for a statusBookWithEnrichment fixture book.
+func (f *statusServiceFixture) createEbookEnabledProfile(t *testing.T, id, name, absURL, token string) {
+	t.Helper()
+	require.NoError(t, f.repo.CreateProfile(
+		id,
+		name,
+		absURL,
+		id,
+		token,
+		database.SyncConfigData{
+			StateFile:          filepath.Join(f.dataDir, "sync-state.json"),
+			ProcessUnreadBooks: true,
+			IncludeEbooks:      true,
+			DryRun:             true,
+		},
+	))
 }
 
 func waitForStatusRun(t *testing.T, service *multiuser.MultiUserService, profileID string) *multiuser.SyncProfileStatus {
@@ -1099,4 +1316,98 @@ func requestJSONRoute(routes http.Handler, method, path string) *httptest.Respon
 	recorder := httptest.NewRecorder()
 	routes.ServeHTTP(recorder, httptest.NewRequest(method, path, nil))
 	return recorder
+}
+
+func TestRunDetailsRestoreSavedEditionAdditionsAcrossClientsAndRestart(t *testing.T) {
+	fixture := newStatusServiceFixture(t, "http://hardcover.invalid")
+	const profileID = "added-profile"
+	const runID = "added-run"
+	require.NoError(t, fixture.multiUser.CreateProfile(profileID, "Added", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{StateFile: "state.json"}))
+	original := syncsvc.SyncSnapshot{
+		ProfileID: profileID, RunID: runID, State: "completed",
+		OutcomeCounts: syncsvc.OutcomeCounts{NeedsReview: 2},
+		BookOutcomes: []syncsvc.BookOutcomeRecord{
+			{BookID: "added", Outcome: syncsvc.OutcomeNeedsReview, Format: "Audiobook", ASIN: " b012345678 ", ISBN: "978-0-306-40615-7", HardcoverBookID: "41"},
+			{BookID: "untouched", Outcome: syncsvc.OutcomeNeedsReview, Format: "Audiobook", ASIN: "B012345679", HardcoverBookID: "42"},
+		},
+	}
+	encoded, err := json.Marshal(original)
+	require.NoError(t, err)
+	report, err := fixture.repo.AcceptSyncRun(&database.SyncRunReport{ProfileID: profileID, RunID: runID, Phase: database.SyncRunPhaseQueued, SnapshotJSON: "{}"})
+	require.NoError(t, err)
+	report.Phase = database.SyncRunPhaseCompleted
+	report.SnapshotJSON = database.SyncSnapshotJSON(encoded)
+	require.NoError(t, fixture.repo.UpsertSyncRunReportContext(context.Background(), report))
+	readDetails := func(service *multiuser.MultiUserService) syncsvc.SyncSnapshot {
+		routes := http.NewServeMux()
+		routes.HandleFunc("GET /api/profiles/{id}/runs/{runID}/details", NewHandler(service, logger.Get()).GetRunDetails)
+		response := requestJSONRoute(routes, http.MethodGet, "/api/profiles/"+profileID+"/runs/"+runID+"/details")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var body struct {
+			Data syncsvc.SyncSnapshot `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+		return body.Data
+	}
+	require.False(t, readDetails(fixture.multiUser).BookOutcomes[0].EditionAdded)
+	operation := func(*database.ProfileWithTokens) (statepkg.Association, error) {
+		return statepkg.Association{
+			ABSItemID: "added", SourceASIN: "B012345678", SourceISBN13: "9780306406157",
+			HardcoverBookID: "41", HardcoverEditionID: "82", ReadingFormat: "audiobook", Provenance: "api_regional_recovered",
+		}, nil
+	}
+	require.NoError(t, fixture.multiUser.RecoverEditionAssociation(context.Background(), profileID, "added", operation))
+	cfg := config.DefaultConfig()
+	cfg.Paths.DataDir = fixture.dataDir
+	restarted := multiuser.NewMultiUserService(fixture.repo, cfg, logger.Get())
+	t.Cleanup(func() { require.NoError(t, restarted.Shutdown(context.Background())) })
+	for _, service := range []*multiuser.MultiUserService{fixture.multiUser, restarted} {
+		details := readDetails(service)
+		require.True(t, details.BookOutcomes[0].EditionAdded)
+		require.False(t, details.BookOutcomes[1].EditionAdded)
+		require.Equal(t, original.OutcomeCounts, details.OutcomeCounts)
+		require.Equal(t, syncsvc.OutcomeNeedsReview, details.BookOutcomes[0].Outcome)
+	}
+	stored, err := fixture.repo.GetSyncRunReport(profileID, runID)
+	require.NoError(t, err)
+	require.Equal(t, report.SnapshotJSON, stored.SnapshotJSON, "historical report is unchanged")
+	_, err = fixture.multiUser.ForgetEditionAssociation(profileID, "added")
+	require.NoError(t, err)
+	require.False(t, readDetails(restarted).BookOutcomes[0].EditionAdded)
+}
+
+func TestRunDetailsKeepsHistoricalSnapshotWhenEditionAnnotationFails(t *testing.T) {
+	fixture := newStatusServiceFixture(t, "http://hardcover.invalid")
+	const profileID = "broken-state-profile"
+	const runID = "broken-state-run"
+	require.NoError(t, fixture.multiUser.CreateProfile(profileID, "Broken state", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{StateFile: "state.json"}))
+	snapshot := syncsvc.SyncSnapshot{
+		ProfileID: profileID, RunID: runID, State: "completed",
+		OutcomeCounts: syncsvc.OutcomeCounts{NeedsReview: 1},
+		BookOutcomes: []syncsvc.BookOutcomeRecord{{
+			BookID: "item", Outcome: syncsvc.OutcomeNeedsReview, EditionAdded: true,
+			EditionAction: &syncsvc.EditionActionRecord{Outcome: "unconfirmed", Data: &syncsvc.EditionActionData{RecoveryToken: "must-not-leak"}},
+		}},
+	}
+	encoded, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	report, err := fixture.repo.AcceptSyncRun(&database.SyncRunReport{ProfileID: profileID, RunID: runID, Phase: database.SyncRunPhaseQueued, SnapshotJSON: "{}"})
+	require.NoError(t, err)
+	report.Phase = database.SyncRunPhaseCompleted
+	report.SnapshotJSON = database.SyncSnapshotJSON(encoded)
+	require.NoError(t, fixture.repo.UpsertSyncRunReportContext(context.Background(), report))
+	require.NoError(t, os.WriteFile(filepath.Join(fixture.dataDir, "state."+profileID), []byte("corrupt state"), 0600))
+
+	routes := http.NewServeMux()
+	routes.HandleFunc("GET /api/profiles/{id}/runs/{runID}/details", NewHandler(fixture.multiUser, logger.Get()).GetRunDetails)
+	response := requestJSONRoute(routes, http.MethodGet, "/api/profiles/"+profileID+"/runs/"+runID+"/details")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var body struct {
+		Data syncsvc.SyncSnapshot `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.True(t, body.Data.EditionActionsUnavailable)
+	require.False(t, body.Data.BookOutcomes[0].EditionAdded)
+	require.Nil(t, body.Data.BookOutcomes[0].EditionAction)
+	require.Equal(t, snapshot.OutcomeCounts, body.Data.OutcomeCounts)
 }

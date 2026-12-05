@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,8 +11,10 @@ import (
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/auth"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/database"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/multiuser"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync"
+	statepkg "github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync/state"
 )
 
 const maxNewProfileIDBytes = 244
@@ -21,6 +24,25 @@ type Handler struct {
 	multiUserService *multiuser.MultiUserService
 	log              logger.Logger
 	authEnabled      bool
+
+	// The factory keeps Audnex region discovery at its external boundary for
+	// focused HTTP tests. Production clients are constructed in the source-draft
+	// handler when this factory is nil.
+	editionDraftAudnexClientFactory func() editionDraftAudnexDiscoverer
+	// A nonzero timeout overrides the source-draft handler's production budget.
+	editionDraftRequestTimeout time.Duration
+	// Bounds simultaneous source lookups, including their outbound requests.
+	editionDraftSlots chan struct{}
+	// These factories keep user-confirmed edition creation at external-client
+	// boundaries for focused HTTP tests. Production defaults use the shared
+	// Audiobookshelf URL policy and the global Hardcover client configuration.
+	editionCreateABSClientFactory    func(string, string, string) (editionCreateABSClient, error)
+	editionCreateHardcoverFactory    func(string) editionCreateHardcoverClient
+	editionCreateAudnexClientFactory func() editionCreateAudnexDiscoverer
+	// A nonzero timeout overrides the optional post-import title lookup budget.
+	editionTitleLookupTimeout time.Duration
+	// editionResyncRunner replaces the profile-scoped one-book resync in tests.
+	editionResyncRunner func(context.Context, *database.ProfileWithTokens, models.AudiobookshelfBook, *statepkg.State, string) (sync.BookResyncResult, error)
 }
 
 // NewHandler creates a new API handler.
@@ -29,7 +51,8 @@ type Handler struct {
 // the HTTP layer does not need a separate single-user service reference.
 func NewHandler(multiUserService *multiuser.MultiUserService, log *logger.Logger) *Handler {
 	h := &Handler{
-		multiUserService: multiUserService,
+		multiUserService:  multiUserService,
+		editionDraftSlots: make(chan struct{}, 2),
 	}
 
 	// Initialize logger if provided
@@ -75,9 +98,12 @@ type UpdateProfileConfigRequest struct {
 
 // APIResponse represents a standard API response
 type APIResponse struct {
-	Success bool        `json:"success"`
-	Data    interface{} `json:"data,omitempty"`
-	Error   string      `json:"error,omitempty"`
+	Success       bool                      `json:"success"`
+	Data          interface{}               `json:"data,omitempty"`
+	Error         string                    `json:"error,omitempty"`
+	ErrorCode     string                    `json:"error_code,omitempty"`
+	Outcome       string                    `json:"outcome,omitempty"`
+	EditionAction *sync.EditionActionRecord `json:"edition_action,omitempty"`
 }
 
 // aggregateSnapshotResponse is intentionally separate from sync.SyncSnapshot:
@@ -335,6 +361,11 @@ func (h *Handler) CreateProfile(w http.ResponseWriter, r *http.Request) {
 		ownerUserID,
 	)
 	if err != nil {
+		if errors.Is(err, multiuser.ErrInvalidAudiobookshelfURL) {
+			h.log.Warn("Rejected Audiobookshelf profile URL: " + err.Error())
+			h.writeErrorResponse(w, http.StatusBadRequest, "audiobookshelf_url is invalid for this deployment's network policy")
+			return
+		}
 		if errors.Is(err, multiuser.ErrProfileStateFileNameTooLong) ||
 			errors.Is(err, multiuser.ErrProfileStateFilePathNotAllowed) {
 			h.writeErrorResponse(w, http.StatusBadRequest, err.Error())
@@ -460,6 +491,11 @@ func (h *Handler) UpdateProfileConfig(w http.ResponseWriter, r *http.Request) {
 		hardcoverToken,
 		req.SyncConfig,
 	); err != nil {
+		if errors.Is(err, multiuser.ErrInvalidAudiobookshelfURL) {
+			h.log.Warn("Rejected Audiobookshelf profile URL: " + err.Error())
+			h.writeErrorResponse(w, http.StatusBadRequest, "audiobookshelf_url is invalid for this deployment's network policy")
+			return
+		}
 		if errors.Is(err, multiuser.ErrProfileStateFileNameTooLong) ||
 			errors.Is(err, multiuser.ErrProfileStateFilePathNotAllowed) {
 			h.writeErrorResponse(w, http.StatusBadRequest, err.Error())
@@ -575,7 +611,87 @@ func (h *Handler) GetRunDetails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.multiUserService.AnnotateEditionAdditions(profileID, snapshot); err != nil {
+		h.log.Error("Failed to load saved edition additions: " + err.Error())
+		snapshot.EditionActionsUnavailable = true
+		for i := range snapshot.BookOutcomes {
+			snapshot.BookOutcomes[i].EditionAdded = false
+			snapshot.BookOutcomes[i].EditionAction = nil
+		}
+	}
+	projectEditionCreateActionErrors(snapshot)
+	h.projectEditionRecoveryCapabilities(r, profileID, profileMetadata, snapshot)
+
 	h.writeSuccessResponse(w, snapshot)
+}
+
+const editionRecoveryUnavailableGuidance = "The signed recovery window expired or the Hardcover token changed. Inspect Hardcover manually before retrying; this request remains blocked from resubmission."
+
+func (h *Handler) projectEditionRecoveryCapabilities(r *http.Request, profileID string, profile *database.SyncProfile, snapshot *sync.SyncSnapshot) {
+	if snapshot == nil {
+		return
+	}
+	canMutate := !h.authEnabled
+	if h.authEnabled {
+		user, authenticated := auth.GetUserFromRequest(r)
+		if authenticated && user != nil {
+			role := auth.UserRole(user.Role)
+			canMutate = role == auth.RoleAdmin ||
+				(profile != nil && profile.OwnerUserID != nil && *profile.OwnerUserID == user.ID && role.HasPermission(auth.PermissionWriteOwn))
+		}
+	}
+	if !canMutate {
+		for i := range snapshot.BookOutcomes {
+			if action := snapshot.BookOutcomes[i].EditionAction; action != nil {
+				action.SubmittedBody = nil
+				if action.Data != nil {
+					action.Data.RecoveryToken = ""
+				}
+			}
+		}
+		return
+	}
+	hasRecoveryToken := false
+	for i := range snapshot.BookOutcomes {
+		action := snapshot.BookOutcomes[i].EditionAction
+		if action != nil && action.Data != nil && action.Data.RecoveryToken != "" {
+			hasRecoveryToken = true
+			break
+		}
+	}
+	if !hasRecoveryToken {
+		return
+	}
+	settings, settingsErr := h.multiUserService.GetProfileHardcoverSettings(profileID)
+	canVerifyRecoveryTokens := settingsErr == nil && settings != nil && settings.HardcoverToken != ""
+	for i := range snapshot.BookOutcomes {
+		action := snapshot.BookOutcomes[i].EditionAction
+		if action == nil || action.Data == nil || action.Data.RecoveryToken == "" {
+			continue
+		}
+		if canVerifyRecoveryTokens {
+			bookID := snapshot.BookOutcomes[i].HardcoverBookID
+			if sync.IsAudiobookIdentifierFallbackRecord(snapshot.BookOutcomes[i]) {
+				bookID = ""
+			}
+			claims := editionRecoveryClaims{
+				ProfileID: profileID, RunID: snapshot.RunID, ABSItemID: snapshot.BookOutcomes[i].BookID,
+				// A recovered unanchored import adds the resolved book ID to the
+				// journal, but its signed capability remains bound to the original
+				// unanchored import's empty HardcoverBookID.
+				HardcoverBookID: bookID, AudibleIdentifier: action.Data.AudibleIdentifier,
+			}
+			if _, valid := verifyEditionRecoveryToken(settings.HardcoverToken, action.Data.RecoveryToken, claims); valid {
+				continue
+			}
+		}
+		action.Data.RecoveryToken = ""
+		action.Outcome = editionOutcomeTransportUnknown
+		action.HTTPStatus = http.StatusConflict
+		action.ErrorCode = "edition_recovery_unavailable"
+		action.Error = editionRecoveryUnavailableGuidance
+		action.Data.Guidance = editionRecoveryUnavailableGuidance
+	}
 }
 
 // GetAllProfileStatuses handles GET /api/status

@@ -449,10 +449,46 @@ class SyncProfileApp {
         bindProfileActions('sync-status', '.status-card[data-profile-id]');
 
         document.getElementById('sync-summary-content').addEventListener('click', (event) => {
+            const refreshPermissions = event.target.closest('button[data-edition-capability-refresh]');
+            if (refreshPermissions) {
+                if (!refreshPermissions.disabled) this.refreshOpenEditionCapability();
+                return;
+            }
             if (!event.target.closest('[data-details-retry]')) return;
             const open = this.openSummary;
             if (open) this.fetchAndRenderDetails({ open, preservePosition: true });
         });
+
+        document.getElementById('sync-summary-content').addEventListener('click', (event) => {
+            const button = event.target.closest('button[data-edition-action]');
+            if (!button || button.disabled) return;
+            const bookId = button.closest('[data-book-id]')?.dataset.bookId;
+            if (button.dataset.editionAction === 'forget') this.openForgetDialog(bookId);
+            else this.openEditionDialog(bookId);
+        });
+        const editionModal = document.getElementById('edition-modal');
+        if (editionModal) {
+            editionModal.addEventListener('click', (event) => {
+                if (event.target === editionModal) {
+                    this.closeEditionDialog();
+                    return;
+                }
+                const button = event.target.closest('button[data-edition-dialog]');
+                if (!button || button.disabled) return;
+                switch (button.dataset.editionDialog) {
+                    case 'close': this.closeEditionDialog(); break;
+                    case 'retry':
+                        if (this.editionDialog?.mode === 'create' && !this.isAudibleImportDialog(this.editionDialog)) this.editionDialog.fieldValues = null;
+                        this.loadEditionDraft();
+                        break;
+                    case 'confirm-create': this.submitEditionCreate(); break;
+                    case 'check-import': this.checkEditionImport(); break;
+                    case 'retry-create': this.submitEditionCreate(); break;
+                    case 'confirm-forget': this.submitForget(); break;
+                }
+            });
+            editionModal.addEventListener('keydown', (event) => this.handleEditionDialogKeydown(event));
+        }
 
         // Tab switching
         document.querySelectorAll('.tab-button').forEach(button => {
@@ -564,7 +600,7 @@ class SyncProfileApp {
     }
 
     async fetchJsonWithTimeout(url, options = {}) {
-        const { signal: requestSignal, ...fetchOptions } = options;
+        const { signal: requestSignal, timeoutMs, ...fetchOptions } = options;
         if (typeof AbortController === 'undefined') {
             const response = await fetch(url, fetchOptions);
             return { response, data: await response.json() };
@@ -575,7 +611,7 @@ class SyncProfileApp {
         const timeout = setTimeout(() => {
             timedOut = true;
             controller.abort();
-        }, STATUS_LOAD_TIMEOUT_MS);
+        }, timeoutMs || STATUS_LOAD_TIMEOUT_MS);
         const abortForRequest = () => controller.abort(requestSignal.reason);
 
         if (requestSignal) {
@@ -987,6 +1023,7 @@ class SyncProfileApp {
         this.abortSessionMutations();
         this.editProfileRequest?.controller?.abort();
         this.editProfileRequest = null;
+        this.closeEditionDialog(true);
         this.users = [];
         this.statuses = Object.create(null);
         this.closeEditModal();
@@ -1315,6 +1352,36 @@ class SyncProfileApp {
         await this.showSyncSummary(profileId);
     }
     
+    addedEditionStorageKey(profileId) {
+        const userId = this.authEnabled ? this.currentUser?.id : 'anonymous';
+        return `added-editions:${JSON.stringify([userId, profileId])}`;
+    }
+
+    loadAddedEditionBookIds(profileId, runId) {
+        try {
+            const saved = JSON.parse(window.localStorage.getItem(this.addedEditionStorageKey(profileId)));
+            if (saved?.runId === runId && Array.isArray(saved.bookIds)
+                && saved.bookIds.every(id => typeof id === 'string')) {
+                return new Set(saved.bookIds);
+            }
+        } catch (_) {
+            // Browser storage may be unavailable or contain invalid data.
+        }
+        return new Set();
+    }
+
+    saveAddedEditionBookId(profileId, runId, bookId) {
+        const bookIds = this.loadAddedEditionBookIds(profileId, runId);
+        bookIds.add(String(bookId));
+        try {
+            window.localStorage.setItem(this.addedEditionStorageKey(profileId), JSON.stringify({
+                runId, bookIds: [...bookIds]
+            }));
+        } catch (_) {
+            // Keep the successful create usable even when storage is blocked.
+        }
+    }
+
     async showSyncSummary(profileId) {
         const status = this.statuses[profileId];
         const runId = status?.snapshot?.run_id;
@@ -1334,11 +1401,15 @@ class SyncProfileApp {
             generation: (previous?.generation || 0) + 1,
             expandedIds: sameRun ? previous.expandedIds : new Set(),
             expandedOutcomes: sameRun && previous.expandedOutcomes instanceof Set ? previous.expandedOutcomes : new Set(),
+            addedEditionBookIds: sameRun ? previous.addedEditionBookIds : this.loadAddedEditionBookIds(profileId, runId),
+            editionCapability: null,
+            editionCapabilityLoaded: false,
             scrollTop: 0
         };
         const open = this.openSummary;
         this.renderStatuses();
         if (!sameRun) this.renderDetailsState('loading', open);
+        this.loadEditionCapability(open);
         await this.fetchAndRenderDetails({ open });
         if (!sameRun && this.openSummary === open) container.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -1351,20 +1422,26 @@ class SyncProfileApp {
             this.clearOpenSummary();
             return;
         }
-        // Replace the open state object rather than mutating it. An older
-        // details response can then never clear or publish the new run.
+        // Advance the run generation so an older details response can never
+        // clear or publish the new run.
         if (runId !== this.openSummary.runId) {
             const previous = this.openSummary;
             previous.detailsController?.abort();
-            this.openSummary = {
-                profileId: previous.profileId,
-                runId,
-                generation: previous.generation + 1,
-                expandedIds: new Set(),
-                expandedOutcomes: new Set(),
-                scrollTop: 0
-            };
-            this.renderDetailsState('loading', this.openSummary);
+            // Keep the profile-scoped capability request/session alive across
+            // run changes. Incrementing generation still invalidates details
+            // responses for the previous run.
+            previous.runId = runId;
+            previous.generation += 1;
+            previous.expandedIds = new Set();
+            previous.expandedOutcomes = new Set();
+            previous.addedEditionBookIds = this.loadAddedEditionBookIds(previous.profileId, runId);
+            previous.scrollTop = 0;
+            previous.detailsController = null;
+            previous.loading = false;
+            previous.renderedRunId = null;
+            previous.records = new Map();
+            this.renderDetailsState('loading', previous);
+            if (!previous.editionCapabilityLoaded && !previous.editionCapabilityRefreshing) this.loadEditionCapability(previous);
         }
         await this.fetchAndRenderDetails({ open: this.openSummary, preservePosition: true });
     }
@@ -1380,6 +1457,103 @@ class SyncProfileApp {
         if (content) content.replaceChildren();
         if (tabs) tabs.replaceChildren();
         if (container) container.style.display = 'none';
+    }
+
+    async loadEditionCapability(open) {
+        const authGeneration = this.authSessionGeneration;
+        const requestGeneration = (open.editionCapabilityRequestGeneration || 0) + 1;
+        open.editionCapabilityRequestGeneration = requestGeneration;
+        try {
+            const { response, data } = await this.fetchJsonWithTimeout(
+                this.profileUrl(open.profileId, '/edition-capability'),
+                { credentials: 'include' }
+            );
+            if (authGeneration !== this.authSessionGeneration || this.openSummary !== open || open.editionCapabilityRequestGeneration !== requestGeneration) return;
+            open.editionCapability = response.ok && data?.success ? data.data : null;
+        } catch (_) {
+            if (authGeneration !== this.authSessionGeneration || this.openSummary !== open || open.editionCapabilityRequestGeneration !== requestGeneration) return;
+            // A failed probe is treated as unverified, so creation remains
+            // available and the create response remains authoritative.
+            open.editionCapability = null;
+        }
+        open.editionCapabilityLoaded = true;
+        this.refreshEditionActionStates(open);
+    }
+
+    refreshEditionActionStates(open) {
+        if (this.openSummary !== open) return;
+        const content = document.getElementById('sync-summary-content');
+        const capabilityRefresh = content?.querySelector?.('[data-edition-capability-refresh]');
+        if (open.runContext?.editionActionsUnavailable) {
+            if (capabilityRefresh) capabilityRefresh.disabled = true;
+            return;
+        }
+        if (capabilityRefresh) {
+            const dryRun = open.editionCapability?.dry_run ?? open.runContext?.dryRun;
+            capabilityRefresh.hidden = Boolean(dryRun);
+            capabilityRefresh.disabled = !open.editionCapabilityLoaded || Boolean(dryRun) || Boolean(open.editionCapabilityRefreshing);
+            capabilityRefresh.textContent = open.editionCapabilityRefreshing ? 'Checking…' : 'Refresh permissions';
+        }
+        content?.querySelectorAll('[data-edition-action="add"]').forEach(button => {
+            const bookId = button.closest('[data-book-id]')?.dataset.bookId;
+            const record = open.records?.get(String(bookId));
+            if (!record) return;
+            if (record.edition_added === true || open.addedEditionBookIds?.has(String(bookId))) {
+                button.outerHTML = '<span class="edition-added" role="status">Hardcover Edition Added</span>';
+                return;
+            }
+            const pendingRecovery = this.editionRequestState(record, open);
+            if (pendingRecovery) {
+                button.textContent = this.editionRequestLabel(pendingRecovery);
+                button.disabled = false;
+                button.removeAttribute('title');
+                return;
+            }
+            const reason = this.editionActionDisabledReason(record, open);
+            button.disabled = Boolean(reason);
+            if (reason) button.title = reason;
+            else button.removeAttribute('title');
+        });
+    }
+
+    async refreshOpenEditionCapability() {
+        const open = this.openSummary;
+        const dryRun = open?.editionCapability?.dry_run ?? open?.runContext?.dryRun;
+        if (!open || open.editionCapabilityRefreshing || this.isViewer() || dryRun) return;
+        open.editionCapabilityRefreshing = true;
+        const authGeneration = this.authSessionGeneration;
+        const requestGeneration = (open.editionCapabilityRequestGeneration || 0) + 1;
+        open.editionCapabilityRequestGeneration = requestGeneration;
+        this.refreshEditionActionStates(open);
+        try {
+            const { response, data } = await this.fetchJsonWithTimeout(
+                this.profileUrl(open.profileId, '/edition-capability/refresh'),
+                { method: 'POST', credentials: 'include' }
+            );
+            if (authGeneration !== this.authSessionGeneration || this.openSummary !== open
+                || open.editionCapabilityRequestGeneration !== requestGeneration) return;
+            if (response.status === 401 || response.status === 403) {
+                this.handleAuthExpiry();
+                return;
+            }
+            if (response.ok && data?.success) {
+                open.editionCapability = data.data;
+                open.editionCapabilityLoaded = true;
+            } else {
+                this.showToast(this.apiErrorMessage(data, `Could not refresh permissions (HTTP ${response.status}).`), 'error');
+            }
+        } catch (_) {
+            if (authGeneration === this.authSessionGeneration && this.openSummary === open
+                && open.editionCapabilityRequestGeneration === requestGeneration) {
+                this.showToast('Could not refresh permissions. Try again.', 'error');
+            }
+        } finally {
+            if (authGeneration === this.authSessionGeneration && this.openSummary === open
+                && open.editionCapabilityRequestGeneration === requestGeneration) {
+                open.editionCapabilityRefreshing = false;
+                this.refreshEditionActionStates(open);
+            }
+        }
     }
 
     captureDetailViewport(content) {
@@ -1470,6 +1644,7 @@ class SyncProfileApp {
         const authGeneration = this.authSessionGeneration;
         const requestGeneration = open.generation;
         const requestRunId = open.runId;
+        const editionActionRevision = open.editionActionRevision || 0;
         const requestController = typeof AbortController === 'undefined' ? null : new AbortController();
         open.detailsController = requestController;
         open.loading = true;
@@ -1493,6 +1668,7 @@ class SyncProfileApp {
             const currentRequest = this.openSummary === open && open.generation === requestGeneration && open.runId === requestRunId;
             const replacingRun = !open.renderedRunId || open.renderedRunId !== requestRunId;
             if (!currentRequest) return;
+            if ((open.editionActionRevision || 0) !== editionActionRevision) return;
             if (!response.ok || !snapshot || snapshot.run_id !== requestRunId || currentRunId !== requestRunId) {
                 if (replacingRun) this.renderDetailsState('error', open);
                 else this.renderDetailsStale(open, `refresh failed (${response.status})`);
@@ -1529,8 +1705,10 @@ class SyncProfileApp {
                 console.error('Error loading sync run details:', error);
             }
         } finally {
-            open.loading = false;
-            if (open.detailsController === requestController) open.detailsController = null;
+            if (open.generation === requestGeneration && open.runId === requestRunId) {
+                open.loading = false;
+                if (open.detailsController === requestController) open.detailsController = null;
+            }
         }
     }
 
@@ -1541,6 +1719,21 @@ class SyncProfileApp {
         if (!open || !content || !tabs) return;
         if (!(open.expandedOutcomes instanceof Set)) open.expandedOutcomes = new Set();
         open.renderedRunId = snapshot.run_id;
+        const editionActionsUnavailable = snapshot.edition_actions_unavailable === true;
+        open.runContext = { runId: snapshot.run_id, state: String(snapshot.state || '').toLowerCase(), dryRun: this.toBool(snapshot.dry_run, false), editionActionsUnavailable };
+        const dialog = this.editionDialog;
+        if (dialog && dialog.profileId === open.profileId && String(dialog.runId) === String(snapshot.run_id)) {
+            dialog.editionActionsUnavailable = editionActionsUnavailable;
+            if (editionActionsUnavailable && !dialog.busy) this.closeEditionDialog();
+            else if (editionActionsUnavailable) this.showEditionDialog();
+        }
+        open.records = new Map((snapshot.book_outcomes || []).map(record => [String(record.book_id), record]));
+        // Fresh details are authoritative, including when a saved match was forgotten.
+        open.addedEditionBookIds = new Set((snapshot.book_outcomes || [])
+            .filter(record => record.edition_added === true).map(record => String(record.book_id)));
+        for (const record of snapshot.book_outcomes || []) {
+            if (record.edition_added === true) this.clearPendingEditionRecovery(open.profileId, snapshot.run_id, record.book_id);
+        }
         const categories = this.outcomeCategories(snapshot.outcome_counts || {});
         const records = new Map((snapshot.book_outcomes || []).map(record => [record.book_id, record]));
         tabs.innerHTML = `<button class="tab-button active" type="button">${this.escapeHtml(this.statuses[open.profileId]?.profile_name || `Profile ${open.profileId}`)}</button>`;
@@ -1581,10 +1774,13 @@ class SyncProfileApp {
             statusMessage = 'Finalizing sync results.';
         }
         const runError = snapshot.run_error || this.statuses[open.profileId]?.terminal_error || '';
+        const capabilityRefreshDryRun = open.editionCapability?.dry_run ?? open.runContext.dryRun;
+        const capabilityRefreshAction = this.isViewer() || editionActionsUnavailable ? '' : `<button type="button" class="btn btn-secondary" data-edition-capability-refresh ${!open.editionCapabilityLoaded || capabilityRefreshDryRun ? 'disabled' : ''} ${open.editionCapabilityRefreshing ? 'disabled' : ''}>${open.editionCapabilityRefreshing ? 'Checking…' : 'Refresh permissions'}</button>`;
         content.innerHTML = `
             <div class="sync-summary" data-run-id="${this.escapeHtmlAttribute(snapshot.run_id)}">
-                <div class="summary-header"><h3>Run details</h3><div class="last-sync">${this.escapeHtml(statusTimestamp.label)}${statusTimestamp.timestamp ? `: ${new Date(statusTimestamp.timestamp).toLocaleString()}` : ''}</div></div>
+                <div class="summary-header"><h3>Run details</h3><div class="last-sync">${this.escapeHtml(statusTimestamp.label)}${statusTimestamp.timestamp ? `: ${new Date(statusTimestamp.timestamp).toLocaleString()}` : ''}</div>${capabilityRefreshAction}</div>
                 <p class="status-message">${statusMessage}</p>
+                ${editionActionsUnavailable ? '<p class="status-message status-error" role="status">Edition actions are unavailable because saved sync state could not be read. Edition actions are disabled for this run; inspect Hardcover manually.</p>' : ''}
                 ${runError ? `<div class="status-message status-error" data-run-error><strong>Run error:</strong> ${this.escapeHtml(runError)}</div>` : ''}
                 <div class="summary-stats">${groups.map(group => `<div class="stat-item ${group.tone}"><span class="stat-value">${group.count}</span><span class="stat-label">${group.label}</span></div>`).join('')}</div>
                 ${groupsHtml}
@@ -1597,8 +1793,8 @@ class SyncProfileApp {
         });
     }
 
-    renderHardcoverCandidate(record) {
-        if (!record || typeof record !== 'object') return '';
+    renderHardcoverCandidate(record, actionsHTML = '') {
+        if (!record || typeof record !== 'object') return actionsHTML;
 
         const value = (raw) => {
             if (typeof raw === 'string') return raw.trim();
@@ -1608,8 +1804,6 @@ class SyncProfileApp {
         const title = value(record.hardcover_title);
         const author = value(record.hardcover_author);
         const publishedYear = value(record.hardcover_published_year);
-        const asin = value(record.hardcover_asin);
-        const isbn = value(record.hardcover_isbn);
         const slug = value(record.hardcover_slug);
         const series = value(record.hardcover_series);
         const seriesNumber = value(record.hardcover_series_number);
@@ -1633,8 +1827,6 @@ class SyncProfileApp {
         }
         addField('Author', author);
         addField('Published', publishedYear);
-        addField('ASIN', asin);
-        addField('ISBN', isbn);
         addField('Slug', slug);
         addField('Series', this.formatSeries(series, seriesNumber));
 
@@ -1650,12 +1842,15 @@ class SyncProfileApp {
                     onerror="window.__absHandleImageError && window.__absHandleImageError(this)">`
             : '';
 
-        if (!fields.length && !coverHTML) return '';
+        if (!fields.length && !coverHTML) return actionsHTML;
+        const detailsColumn = fields.length || actionsHTML
+            ? `<div class="hardcover-candidate-details">${fields.length ? `<div class="book-meta">${fields.join('')}</div>` : ''}${actionsHTML}</div>`
+            : '';
         return `<section class="hardcover-candidate" aria-label="Hardcover candidate">
             <h4>Hardcover candidate</h4>
             <div class="hardcover-candidate-content">
                 ${coverHTML ? `<div class="hardcover-candidate-cover">${coverHTML}</div>` : ''}
-                ${fields.length ? `<div class="book-meta">${fields.join('')}</div>` : ''}
+                ${detailsColumn}
             </div>
         </section>`;
     }
@@ -1723,6 +1918,38 @@ class SyncProfileApp {
         </div>`;
     }
 
+    syncReasonText(reason) {
+        const known = {
+            audible_import_available: 'No Hardcover match found. Import by Audible ASIN is available.'
+        };
+        return known[reason] || reason;
+    }
+
+    syncMatchMethodText(matchMethod, record = {}) {
+        const value = String(matchMethod || '').trim().toLowerCase();
+        const saved = value.startsWith('saved_');
+        let method = saved ? value.slice(6) : value;
+        const audiobook = String(record.format || '').trim().toLowerCase() === 'audiobook';
+        const sourceASIN = this.editionSourceASIN(record);
+        if (method === 'edition') {
+            method = !audiobook && /^[a-z0-9]{10}$/i.test(sourceASIN) ? 'edition_asin' : 'isbn';
+        }
+        const known = {
+            title_author: 'Title and author',
+            audible_mapping: 'Audible ASIN',
+            audible_asin: 'Audible ASIN',
+            asin: audiobook ? 'Audible ASIN' : 'Edition ASIN',
+            isbn: 'ISBN',
+            isbn_10: 'ISBN',
+            isbn_13: 'ISBN',
+            edition_asin: 'Edition ASIN'
+        };
+        const label = Object.prototype.hasOwnProperty.call(known, method) ? known[method] : 'Unknown';
+        const temporary = !saved && audiobook && (method === 'edition_asin' ||
+            (['isbn', 'isbn_10', 'isbn_13'].includes(method) && sourceASIN !== ''));
+        return temporary ? `${label} (temporary)` : label;
+    }
+
     renderOutcomeRecord(record, audiobookshelfBaseURL = '') {
         const bookId = String(record.book_id || '');
         const title = this.escapeHtml(record.title || 'Unknown title');
@@ -1731,6 +1958,7 @@ class SyncProfileApp {
         const asin = String(record.asin || '').trim();
         const isbn = String(record.isbn || '').trim();
         const format = String(record.format || '').trim();
+        const matchMethod = record.match_method || (['synced', 'already_current'].includes(record.outcome) ? 'unknown' : '');
         const series = this.formatSeries(record.series, record.series_number);
         const audibleURL = record.outcome === 'needs_review'
             ? this.buildAudibleBookURL(asin)
@@ -1738,6 +1966,7 @@ class SyncProfileApp {
         const goodreadsURL = record.outcome === 'needs_review'
             ? this.buildGoodreadsSearchURL(isbn)
             : '';
+        const editionActionsHTML = this.renderEditionActions(record);
         const titleHTML = audiobookshelfURL
             ? `<a class="book-title-link" href="${this.escapeHtmlAttribute(audiobookshelfURL)}" target="_blank" rel="noopener noreferrer" title="Open in Audiobookshelf">${title} <span class="external-link-mark" aria-hidden="true">↗</span></a>`
             : title;
@@ -1763,14 +1992,1311 @@ class SyncProfileApp {
                         ${hardcoverLink ? `<div class="book-service-links">${hardcoverLink}</div>` : ''}
                     </div>
                     ${record.author ? `<div><strong>Author:</strong> ${this.escapeHtml(record.author)}</div>` : ''}
-                    <div class="book-meta">${asinHTML}${isbnHTML}${format ? `<span><strong>Format:</strong> ${this.escapeHtml(format)}</span>` : ''}${series ? `<span><strong>Series:</strong> ${this.escapeHtml(series)}</span>` : ''}</div>
-                    ${record.match_method ? `<div><strong>Match method:</strong> ${this.escapeHtml(record.match_method)}</div>` : ''}
-                    ${record.outcome === 'needs_review' ? this.renderHardcoverCandidate(record) : ''}
-                    ${record.reason ? `<div class="book-reason"><strong>Reason:</strong> ${this.escapeHtml(record.reason)}</div>` : ''}
+                    <div class="book-meta">${asinHTML}${isbnHTML}${series ? `<span><strong>Series:</strong> ${this.escapeHtml(series)}</span>` : ''}${format ? `<span><strong>Format:</strong> ${this.escapeHtml(format)}</span>` : ''}</div>
+                    ${matchMethod ? `<div class="book-meta"><span><strong>Match method:</strong> ${this.escapeHtml(this.syncMatchMethodText(matchMethod, record))}</span></div>` : ''}
+                    ${record.outcome === 'needs_review' && !this.isAudibleImportRecord(record) ? this.renderHardcoverCandidate(record, editionActionsHTML) : editionActionsHTML}
+                    ${record.reason ? `<div class="book-reason"><strong>Reason:</strong> ${this.escapeHtml(this.syncReasonText(record.reason))}</div>` : ''}
                     ${record.error ? `<div class="book-error"><strong>Error:</strong> ${this.escapeHtml(record.error)}</div>` : ''}
                 </div>
             </div>
         </article>`;
+    }
+
+    // ---- Edition creation and forget-match (Sync Status details) ----
+
+    profileIsSyncing(profileId) {
+        return this.isActiveRunPhase(this.statusPhase(this.statuses[profileId]));
+    }
+
+    isMatchedRecord(record) {
+        return ['synced', 'already_current', 'skipped', 'would_sync'].includes(record?.outcome)
+            && Boolean(String(record.hardcover_book_id || '').trim());
+    }
+
+    isAudibleImportRecord(record) {
+        return (record?.outcome === 'needs_review' && record?.reason === 'audible_import_available')
+            || this.audiobookIdentifierFallbackActionEligible(record);
+    }
+
+    editionSourceASIN(record) {
+        const preferred = String(record?.source_asin || '').trim();
+        return preferred || String(record?.asin || '').trim();
+    }
+
+    audiobookIdentifierFallbackActionEligible(record) {
+        return ['edition_asin', 'isbn'].includes(record?.match_method)
+            && String(record.format || '').trim().toLowerCase() === 'audiobook'
+            && ['synced', 'already_current', 'skipped'].includes(record.outcome)
+            && /^[a-z0-9]{10}$/i.test(this.editionSourceASIN(record));
+    }
+
+    // Returns null when the create action applies, or a reason it does not.
+    editionCreateIneligibleReason(record, runContext) {
+        const identifierFallback = this.audiobookIdentifierFallbackActionEligible(record);
+        if (!record || (record.outcome !== 'needs_review' && !identifierFallback)) return 'Only needs-review items or eligible audiobook fallback matches can be resolved here.';
+        if (!runContext || !['completed', 'canceled'].includes(runContext.state)) return 'Wait for the run to complete.';
+        if (identifierFallback) return null;
+        const audibleImport = this.isAudibleImportRecord(record);
+        if (audibleImport && !/^[a-z0-9]{10}$/i.test(this.editionSourceASIN(record))) return 'Audible import requires a valid 10-character ASIN from Audiobookshelf.';
+        if (!audibleImport && !/^\d+$/.test(String(record.hardcover_book_id || '').trim())) return 'No Hardcover book was matched for this item.';
+        if (!['audiobook', 'ebook'].includes(String(record.format || '').trim().toLowerCase())) return 'The reading format is unknown.';
+        const sourceASIN = this.editionSourceASIN(record);
+        const audioASINReason = this.audiobookSourceASINIneligibleReason(record.format, sourceASIN, record.isbn);
+        if (audioASINReason) return audioASINReason;
+        if (!sourceASIN && !String(record.isbn || '').trim()) return 'The item needs an ASIN or ISBN.';
+        return null;
+    }
+
+    audiobookSourceASINIneligibleReason(format, asin, isbn) {
+        if (String(format || '').trim().toLowerCase() !== 'audiobook') return '';
+        if (/^[a-z0-9]{10}$/i.test(String(asin || '').trim())) return '';
+        if (this.sourceISBNIsShapeValid(isbn)) return '';
+        return 'Audiobook edition creation requires a valid ASIN or ISBN from Audiobookshelf.';
+    }
+
+    sourceISBNIsShapeValid(isbn) {
+        return /^(?:[0-9]{9}[0-9Xx]|[0-9]{13})$/.test(String(isbn || '').replace(/[\s\-_.\u2010-\u2015]/g, ''));
+    }
+
+    renderEditionActions(record) {
+        const open = this.openSummary;
+        if (!open || this.isViewer()) return '';
+        if (open.runContext?.editionActionsUnavailable) return '';
+        const profileId = open.profileId;
+        const syncing = this.profileIsSyncing(profileId);
+        if (record.outcome === 'needs_review') {
+            return `<div class="edition-actions">${this.renderAddEditionAction(record, open)}</div>`;
+        }
+        if (this.isMatchedRecord(record)) {
+            const syncingNote = 'A sync is running for this profile; this action will be available again when it finishes.';
+            const fallbackEligible = this.audiobookIdentifierFallbackActionEligible(record);
+            return `<div class="edition-actions">
+                <div class="book-meta"><span><strong>Hardcover target:</strong> book ${this.escapeHtml(record.hardcover_book_id)}${record.edition_id ? `, edition ${this.escapeHtml(record.edition_id)}` : ''}</span></div>
+                ${fallbackEligible ? this.renderAddEditionAction(record, open) : ''}
+                <button type="button" class="book-service-link edition-action-pill" data-edition-action="forget" ${syncing ? `disabled title="${this.escapeHtmlAttribute(syncingNote)}"` : ''}>Forget match</button>
+            </div>`;
+        }
+        return '';
+    }
+
+    renderAddEditionAction(record, open) {
+        if (record.edition_added === true || open.addedEditionBookIds?.has(String(record.book_id))) {
+            return '<span class="edition-added" role="status">Hardcover Edition Added</span>';
+        }
+        const recovery = this.editionRequestState(record, open);
+        if (recovery) {
+            return `<button type="button" class="book-service-link edition-action-pill" data-edition-action="add">${this.escapeHtml(this.editionRequestLabel(recovery))}</button>`;
+        }
+        const disabledReason = this.editionActionDisabledReason(record, open);
+        const label = this.audiobookIdentifierFallbackActionEligible(record) ? 'Import Audible edition' : 'Add edition';
+        return `<button type="button" class="book-service-link edition-action-pill" data-edition-action="add" ${disabledReason ? `disabled title="${this.escapeHtmlAttribute(disabledReason)}"` : ''}>${label}</button>`;
+    }
+
+    editionActionDisabledReason(record, open) {
+        if (this.profileIsSyncing(open.profileId)) return 'A sync is running for this profile; this action will be available again when it finishes.';
+        const ineligible = this.editionCreateIneligibleReason(record, open.runContext);
+        if (ineligible) return ineligible;
+        if (open.runContext?.dryRun || open.editionCapability?.dry_run) return 'This profile is in dry run: no edition can be created.';
+        if (open.editionCapabilityRefreshing) return 'Checking whether this profile can add this edition.';
+        if (!open.editionCapabilityLoaded) return 'Checking whether this profile can add this edition.';
+        const gate = this.editionCapabilityGate(open.editionCapability, record.format, this.editionSourceASIN(record));
+        return gate.blocked ? gate.reason : '';
+    }
+
+    apiErrorMessage(data, fallback) {
+        const error = data?.error;
+        if (typeof error === 'string' && error) return error;
+        if (error && typeof error.message === 'string') return error.message;
+        return fallback;
+    }
+
+    // Milliseconds to wait for a Retry-After header (delta-seconds or an HTTP
+    // date). Older servers omit it, so fall back to a short fixed wait.
+    retryAfterMs(headerValue, now = Date.now()) {
+        const fallback = 2000;
+        const raw = String(headerValue ?? '').trim();
+        if (!raw) return fallback;
+        if (/^\d+$/.test(raw)) return Math.min(Number(raw), 300) * 1000;
+        const date = Date.parse(raw);
+        if (Number.isNaN(date)) return fallback;
+        return Math.min(Math.max(date - now, 0), 300000);
+    }
+
+    startEditionPostRetryWait(dialog, response) {
+        dialog.retryAt = Date.now() + this.retryAfterMs(response.headers?.get?.('Retry-After'));
+        if (dialog.timer) clearInterval(dialog.timer);
+        dialog.timer = setInterval(() => {
+            if (this.editionDialog !== dialog) {
+                clearInterval(dialog.timer);
+                dialog.timer = null;
+                return;
+            }
+            const waitMs = Math.max(0, dialog.retryAt - Date.now());
+            if (waitMs === 0) {
+                clearInterval(dialog.timer);
+                dialog.timer = null;
+                // Preserve any ebook edits made while waiting before replacing controls.
+                if (dialog.outcome === 'not_submitted' && dialog.draft) this.readEditionFormFields();
+                this.showEditionDialog();
+                return;
+            }
+            const buttons = document.getElementById('edition-modal-content')?.querySelectorAll?.(
+                '[data-edition-dialog="retry-create"], [data-edition-dialog="check-import"]'
+            ) || [];
+            for (const button of buttons) {
+                button.textContent = `Retry in ${Math.ceil(waitMs / 1000)}s`;
+                button.disabled = true;
+            }
+        }, 1000);
+    }
+
+    // Known API codes for capability reason/warning are machine-readable
+    // (see docs/openapi.yaml); translate the ones we recognize into text and
+    // fall back to whatever the server sent for anything new.
+    capabilityReasonText(code) {
+        const known = {
+            hardcover_token_missing: 'This profile has no Hardcover token configured, so it cannot write to Hardcover.',
+            insufficient_scope: "This profile's Hardcover token does not have permission for this action."
+        };
+        return known[code] || code;
+    }
+
+    // Applies capability evidence for the record's format.
+    editionCapabilityGate(capability, format, asin) {
+        if (!capability) return { blocked: false };
+        const status = String(format).toLowerCase() === 'ebook' ? capability.ebook
+            : /^[a-z0-9]{10}$/i.test(String(asin || '').trim()) ? capability.audiobook
+            : (capability.audiobook_isbn || capability.ebook);
+        if (!status) return { blocked: false };
+        if (status.status === 'denied' || status.can_attempt === false) {
+            return { blocked: true, reason: status.reason ? this.capabilityReasonText(status.reason) : 'The Hardcover token is not permitted to add this edition.' };
+        }
+        return { blocked: false };
+    }
+
+    closeEditionDialog(force = false) {
+        const dialog = this.editionDialog;
+        if (!force && dialog?.mode === 'create' && dialog.busy) return false;
+        dialog?.controller?.abort();
+        if (dialog?.timer) clearInterval(dialog.timer);
+        this.editionDialog = null;
+        const modal = document.getElementById('edition-modal');
+        const content = document.getElementById('edition-modal-content');
+        if (content) content.replaceChildren();
+        if (modal) modal.style.display = 'none';
+        const opener = this.editionDialogOpener;
+        this.editionDialogOpener = null;
+        if (!force && opener?.isConnected) opener.focus?.({ preventScroll: true });
+        return true;
+    }
+
+    editionDialogFocusables() {
+        const content = document.getElementById('edition-modal-content');
+        const controls = content?.querySelectorAll?.('a[href], button, input, select, textarea, summary, [tabindex]') || [];
+        return [...controls].filter(control => control.tabIndex >= 0 && !control.disabled && !control.hidden);
+    }
+
+    // Escape closes the dialog (closeEditionDialog refuses while a create is
+    // in flight) and Tab wraps inside it so focus cannot reach the page behind.
+    handleEditionDialogKeydown(event) {
+        if (!this.editionDialog) return;
+        if (event.key === 'Escape') {
+            event.preventDefault?.();
+            this.closeEditionDialog();
+            return;
+        }
+        if (event.key !== 'Tab') return;
+        const focusables = this.editionDialogFocusables();
+        if (focusables.length === 0) {
+            event.preventDefault?.();
+            return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (event.shiftKey && (active === first || !focusables.includes(active))) {
+            event.preventDefault?.();
+            last.focus();
+        } else if (!event.shiftKey && (active === last || !focusables.includes(active))) {
+            event.preventDefault?.();
+            first.focus();
+        }
+    }
+
+    showEditionDialog() {
+        const modal = document.getElementById('edition-modal');
+        const content = document.getElementById('edition-modal-content');
+        if (!modal || !content || !this.editionDialog) return;
+        const scrollTop = content.querySelector?.('.edition-dialog-body')?.scrollTop || 0;
+        if (modal.style.display !== 'block') this.editionDialogOpener = document.activeElement || null;
+        content.innerHTML = this.renderEditionDialog(this.editionDialog);
+        modal.style.display = 'block';
+        const body = content.querySelector?.('.edition-dialog-body');
+        if (body) body.scrollTop = scrollTop;
+        // Re-rendering replaces the controls, so put focus back inside the dialog.
+        if (!content.contains?.(document.activeElement)) {
+            (this.editionDialogFocusables()[0] || body)?.focus?.({ preventScroll: true });
+        }
+    }
+
+    async openEditionDialog(bookId) {
+        if (this.editionDialog?.mode === 'create' && this.editionDialog.busy) return;
+        const open = this.openSummary;
+        const record = open?.records?.get(String(bookId));
+        if (!open || !record || this.isViewer() || open.runContext?.editionActionsUnavailable) return;
+        if (record.edition_added === true) return;
+        const recovery = this.editionRequestState(record, open);
+        if (!recovery) {
+            if (open.addedEditionBookIds?.has(String(bookId))) return;
+            if (this.editionCreateIneligibleReason(record, open.runContext)) return;
+            if (this.profileIsSyncing(open.profileId)) return;
+            if (!open.editionCapabilityLoaded) return;
+            if (this.editionCapabilityGate(open.editionCapability, record.format, this.editionSourceASIN(record)).blocked) return;
+        }
+        this.closeEditionDialog();
+        this.editionDialog = {
+            mode: 'create', profileId: open.profileId, runId: open.runContext.runId,
+            runDryRun: open.runContext.dryRun, record, draft: null, capability: null,
+            loading: true, busy: false, error: '', retryAt: 0, result: null,
+            audibleImport: this.isAudibleImportRecord(record), audibleIdentifier: ''
+        };
+        if (recovery) {
+            Object.assign(this.editionDialog, {
+                draft: recovery.draft || null, loading: false, outcome: recovery.outcome || 'unconfirmed',
+                recovery: recovery.recovery, submittedBody: recovery.submittedBody,
+                recoveryTitle: recovery.title || record.title,
+                recoveryBookId: recovery.recoveryBookId || recovery.recovery?.hardcoverBookId,
+                error: recovery.error || '', transportError: recovery.transportError || '',
+                errorHttpStatus: recovery.errorHttpStatus || 0, errorCode: recovery.errorCode || '',
+                recoveryHttpStatus: recovery.recoveryHttpStatus || 0, recoveryErrorCode: recovery.recoveryErrorCode || '',
+                editionProblem: recovery.editionProblem || null, retryCreate: recovery.outcome === 'not_submitted',
+                fieldValues: recovery.fieldValues || {}
+            });
+            if (recovery.outcome === 'not_submitted' && !recovery.draft) {
+                const restoredDialog = this.editionDialog;
+                const submittedIdentifier = recovery.submittedBody?.audible_identifier;
+                if (this.isAudibleImportDialog(restoredDialog) && typeof submittedIdentifier === 'string') {
+                    // Re-preview the saved request exactly; the server validates its region.
+                    restoredDialog.audibleIdentifier = submittedIdentifier;
+                }
+                await this.loadEditionDraft();
+                if (this.editionDialog !== restoredDialog) return;
+                restoredDialog.error = recovery.error || '';
+            }
+            this.showEditionDialog();
+            return;
+        }
+        this.showEditionDialog();
+        await this.loadEditionDraft();
+    }
+
+    async loadEditionDraft() {
+        const dialog = this.editionDialog;
+        if (!dialog || dialog.mode !== 'create' || dialog.busy) return;
+        if (dialog.retryAt && Date.now() < dialog.retryAt) return;
+        dialog.loading = true;
+        dialog.error = '';
+        dialog.retryAt = 0;
+        if (this.isAudibleImportDialog(dialog)) dialog.draft = null;
+        if (dialog.timer) { clearInterval(dialog.timer); dialog.timer = null; }
+        dialog.controller?.abort();
+        const controller = typeof AbortController === 'undefined' ? null : new AbortController();
+        dialog.controller = controller;
+        this.showEditionDialog();
+        const base = this.profileUrl(dialog.profileId);
+        // The server allows up to 25s for region/Audnexus discovery on this
+        // endpoint (defaultEditionDraftRequestTimeout); give it enough room.
+        const options = { credentials: 'include', timeoutMs: 30000, ...(controller ? { signal: controller.signal } : {}) };
+        const draftURL = `${base}/edition-drafts/source/${encodeURIComponent(dialog.record.book_id)}${this.isAudibleImportDialog(dialog) && dialog.audibleIdentifier ? `?audible_identifier=${encodeURIComponent(dialog.audibleIdentifier)}` : ''}`;
+        try {
+            const [draftResult, capabilityResult] = await Promise.all([
+                this.fetchJsonWithTimeout(draftURL, options),
+                this.fetchJsonWithTimeout(`${base}/edition-capability`, options).catch(error => {
+                    if (error.name === 'AbortError') throw error;
+                    return null;
+                })
+            ]);
+            if (this.editionDialog !== dialog) return;
+            const { response, data } = draftResult;
+            if (response.status === 401 || response.status === 403) {
+                this.closeEditionDialog();
+                this.handleAuthExpiry();
+                return;
+            }
+            dialog.capability = capabilityResult && capabilityResult.response.ok && capabilityResult.data?.success
+                ? capabilityResult.data.data : null;
+            if (response.status === 429) {
+                const wait = this.retryAfterMs(response.headers?.get?.('Retry-After'));
+                dialog.retryAt = Date.now() + wait;
+                dialog.error = this.apiErrorMessage(data, 'The edition service is busy.');
+                dialog.timer = setInterval(() => {
+                    if (this.editionDialog !== dialog) { clearInterval(dialog.timer); return; }
+                    const waitMs = Math.max(0, dialog.retryAt - Date.now());
+                    const retryButton = document.getElementById('edition-modal-content')
+                        ?.querySelector?.('[data-edition-dialog="retry"]');
+                    if (retryButton) {
+                        retryButton.textContent = waitMs > 0
+                            ? `Retry in ${Math.ceil(waitMs / 1000)}s`
+                            : this.isAudibleImportDialog(dialog) ? 'Retry preview' : dialog.draft ? 'Refresh preview' : 'Retry';
+                        retryButton.disabled = waitMs > 0 || dialog.busy;
+                    }
+                    if (waitMs === 0) { clearInterval(dialog.timer); dialog.timer = null; }
+                }, 1000);
+            } else if (!response.ok || !data?.success) {
+                dialog.error = this.apiErrorMessage(data, `The edition preview failed (${response.status}).`);
+            } else {
+                dialog.draft = data.data;
+            }
+        } catch (error) {
+            if (error.name === 'AbortError' || this.editionDialog !== dialog) return;
+            dialog.error = `The edition preview could not be loaded: ${error.message}`;
+        }
+        dialog.loading = false;
+        this.showEditionDialog();
+    }
+
+    renderDraftField(name, label, value, dialog) {
+        const original = value || '';
+        const current = dialog.fieldValues?.[name] ?? original;
+        return `<label class="edition-field"><span>${this.escapeHtml(label)}</span><input type="text" name="${name}" value="${this.escapeHtmlAttribute(current)}" data-original="${this.escapeHtmlAttribute(original)}" autocomplete="off"></label>`;
+    }
+
+    renderEditionDialog(dialog) {
+        const record = dialog.record;
+        const title = dialog.mode === 'forget' ? 'Forget saved match' : 'Add edition to Hardcover';
+        if (this.editionActionsUnavailableForDialog(dialog)) {
+            const closeDisabled = dialog.busy ? ' disabled' : '';
+            return `<div class="modal-header"><h3>${title}</h3><button type="button" class="modal-close" data-edition-dialog="close" aria-label="Close"${closeDisabled}>&times;</button></div>
+                <div class="edition-dialog-body" role="dialog" aria-modal="true" tabindex="-1" aria-label="${this.escapeHtmlAttribute(title)}">
+                    <p class="edition-warning" role="alert">Edition actions are unavailable because saved sync state could not be read. Edition actions are disabled for this run; inspect Hardcover manually.</p>
+                    ${dialog.busy ? '<p role="status">The request already in progress will finish safely.</p>' : '<button type="button" class="btn btn-secondary" data-edition-dialog="close">Close</button>'}
+                </div>`;
+        }
+        let body;
+        let showSubject = true;
+        if (dialog.mode === 'forget') {
+            body = this.renderForgetBody(dialog);
+        } else if (dialog.result) {
+            body = this.renderCreateResult(dialog.result);
+        } else if (dialog.outcome === 'failed') {
+            body = dialog.editionProblem ? this.renderEditionReport(dialog)
+                : `<div class="edition-error" role="alert"><strong>Hardcover edition request failed</strong><p>${this.escapeHtml(dialog.error || 'Hardcover confirmed that this request failed. Inspect Hardcover and run a new sync before taking further action.')}</p>${this.renderEditionTechnicalDetails(dialog)}</div><div class="form-actions edition-create-actions">${this.renderOpenHardcoverLink(dialog)}<button type="button" class="btn btn-warning" data-edition-dialog="close">Close</button></div>`;
+        } else if (dialog.outcome === 'unconfirmed') {
+            body = this.renderEditionImportUnconfirmed(dialog);
+        } else {
+            body = this.renderCreateBody(dialog);
+            // The loaded draft renders its own Audiobookshelf section with
+            // the cover and title/author, so skip the generic subject line.
+            showSubject = dialog.loading || !dialog.draft;
+        }
+        const subjectHtml = showSubject ? `<div class="edition-dialog-subject">
+                    ${this.renderAudiobookshelfCover(record)}
+                    <p><strong>${this.escapeHtml(record.title || 'Unknown title')}</strong>${record.author ? ` by ${this.escapeHtml(record.author)}` : ''}</p>
+                </div>` : '';
+        const closeDisabled = dialog.mode === 'create' && dialog.busy ? ' disabled' : '';
+        return `<div class="modal-header"><h3>${title}</h3><button type="button" class="modal-close" data-edition-dialog="close" aria-label="Close"${closeDisabled}>&times;</button></div>
+            <div class="edition-dialog-body" role="dialog" aria-modal="true" tabindex="-1" aria-label="${this.escapeHtmlAttribute(title)}">
+                ${subjectHtml}
+                ${body}
+            </div>`;
+    }
+
+    editionActionsUnavailableForDialog(dialog) {
+        if (dialog?.editionActionsUnavailable) return true;
+        const open = this.openSummary;
+        return open?.profileId === dialog?.profileId
+            && String(open.runContext?.runId) === String(dialog?.runId)
+            && open.runContext?.editionActionsUnavailable === true;
+    }
+
+    renderWarnings(draft) {
+        return (draft.warnings || []).map(warning =>
+            `<div class="edition-warning" data-warning="${this.escapeHtmlAttribute(warning.code)}">${this.escapeHtml(warning.message)}</div>`).join('');
+    }
+
+    renderAudibleImportWarnings(draft) {
+        return (draft.warnings || [])
+            .filter(warning => draft.audnexus_record || ![
+                'language_defaults_to_english', 'audnex_lookup_failed', 'audnex_temporarily_unavailable'
+            ].includes(warning.code))
+            .map(warning => `<div class="edition-warning" data-warning="${this.escapeHtmlAttribute(warning.code)}">${this.escapeHtml(warning.message)}</div>`)
+            .join('');
+    }
+
+    renderAudiobookMetadataPreview(preview) {
+        if (!preview) return '';
+        const fields = [
+            ['Title', preview.title], ['Subtitle', preview.subtitle], ['Author', preview.author],
+            ['Narrator', preview.narrator], ['Publisher', preview.publisher], ['Language', preview.language],
+            ['Release date', preview.release_date], ['Edition format', preview.edition_format],
+            ['Edition information', preview.edition_information], ['ISBN-10', preview.isbn_10],
+            ['ISBN-13', preview.isbn_13]
+        ].filter(([, value]) => String(value || '').trim());
+        const audioSeconds = Number(preview.audio_seconds);
+        if (Number.isFinite(audioSeconds) && audioSeconds > 0) {
+            const hours = Math.floor(audioSeconds / 3600);
+            const minutes = Math.floor((audioSeconds % 3600) / 60);
+            const seconds = Math.floor(audioSeconds % 60);
+            const duration = [hours && `${hours} hr`, minutes && `${minutes} min`, !hours && !minutes && `${seconds} sec`]
+                .filter(Boolean).join(' ');
+            fields.push(['Audio length', duration]);
+        }
+        if (!fields.length) return '';
+        return `<details class="edition-source-section edition-audiobook-preview">
+            <summary>Audiobookshelf audiobook details <span class="edition-note">(read-only source metadata)</span></summary>
+            <div class="book-meta edition-preview">${fields.map(([label, value]) =>
+                `<span><strong>${this.escapeHtml(label)}:</strong> ${this.escapeHtml(value)}</span>`).join('')}</div>
+        </details>`;
+    }
+
+    renderCreateBody(dialog) {
+        if (this.isAudibleImportDialog(dialog)) return this.renderAudibleImportBody(dialog);
+        const record = dialog.record;
+        const errorHtml = dialog.error ? `<div class="edition-error" role="alert">${this.escapeHtml(dialog.error)}${this.renderEditionTechnicalDetails(dialog)}</div>` : '';
+        const waitMs = dialog.retryAt ? Math.max(0, dialog.retryAt - Date.now()) : 0;
+        const waiting = waitMs > 0;
+        const retryLabel = waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : 'Retry';
+        if (dialog.loading) return '<p role="status">Loading edition preview…</p>';
+        const closeButton = `<button type="button" class="btn btn-warning" data-edition-dialog="close" ${dialog.busy ? 'disabled' : ''}>Cancel</button>`;
+        if (dialog.outcome === 'created' || dialog.outcome === 'transport_unknown') {
+            const openLink = this.renderOpenHardcoverLink(dialog);
+            const created = dialog.outcome === 'created';
+            const title = created ? 'Edition created; match not saved.' : 'The import result is unknown.';
+            const description = created ? dialog.error : (dialog.transportError || 'The server returned no usable confirmation. The import may still have been submitted; check Hardcover before trying again.');
+            const technicalDialog = created ? dialog : { ...dialog, recoveryHttpStatus: dialog.errorHttpStatus };
+            const recoveryAction = created && dialog.recovery?.recoveryToken
+                ? `<button type="button" class="btn btn-primary" data-edition-dialog="check-import" ${dialog.busy || waiting ? 'disabled' : ''}>${waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : dialog.busy ? 'Saving…' : 'Save match'}</button>` : '';
+            return `<div class="edition-warning" role="alert"><strong>${title}</strong><p>${this.escapeHtml(description)}</p>${this.renderEditionTechnicalDetails(technicalDialog)}</div><div class="form-actions edition-create-actions">${recoveryAction}${openLink}${closeButton}</div>${dialog.checkError ? `<div class="edition-error" role="alert">${this.escapeHtml(dialog.checkError)}</div>` : ''}`;
+        }
+        if (!dialog.draft) {
+            return `${errorHtml}<div class="form-actions edition-create-actions"><button type="button" class="btn btn-secondary" data-edition-dialog="retry" ${waiting ? 'disabled' : ''}>${retryLabel}</button>${closeButton}</div>`;
+        }
+        const draft = dialog.draft;
+        const isEbook = draft.reading_format === 'ebook';
+        const gate = this.editionCapabilityGate(dialog.capability, draft.reading_format || record.format, draft.source_identifiers?.asin);
+        const dryRun = Boolean(draft.dry_run || dialog.capability?.dry_run || dialog.runDryRun);
+        const syncing = this.profileIsSyncing(dialog.profileId);
+        const ids = draft.source_identifiers || {};
+        const audioASINReason = this.audiobookSourceASINIneligibleReason(draft.reading_format, ids.asin, ids.isbn);
+        const isbn = String(ids.isbn || '').trim();
+        const series = this.formatSeries(record.series, record.series_number);
+        const sourceHtml = `<section class="hardcover-candidate" aria-label="From Audiobookshelf">
+            <h4>From Audiobookshelf</h4>
+            <div class="hardcover-candidate-content">
+                <div class="hardcover-candidate-cover">${this.renderAudiobookshelfCover(record)}</div>
+                <div class="hardcover-candidate-details">
+                    <div class="book-meta">
+                        <span><strong>Title:</strong> ${this.escapeHtml(record.title || 'Unknown title')}</span>
+                        ${record.author ? `<span><strong>Author:</strong> ${this.escapeHtml(record.author)}</span>` : ''}
+                        <span><strong>ASIN (source identifier):</strong> ${this.escapeHtml(ids.asin || 'none')}</span>
+                        ${isbn ? `<span><strong>ISBN:</strong> ${this.escapeHtml(isbn)}</span>` : ''}
+                        ${series ? `<span><strong>Series:</strong> ${this.escapeHtml(series)}</span>` : ''}
+                        <span><strong>Format:</strong> ${this.escapeHtml(draft.reading_format || '')}</span>
+                    </div>
+                </div>
+            </div>
+        </section>`;
+        const hardcoverTargetHtml = this.renderHardcoverCandidate(record);
+        let regionHtml = '';
+        let editHtml = '';
+        let audnexHtml = '';
+        if (isEbook) {
+            const c = draft.ebook_candidate || {};
+            editHtml = `<fieldset class="edition-fields"><legend>Edition details (from Audiobookshelf — correct before creating)</legend>
+                ${this.renderDraftField('title', 'Title', c.title, dialog)}
+                ${this.renderDraftField('subtitle', 'Subtitle', c.subtitle, dialog)}
+                ${this.renderDraftField('asin', 'ASIN', c.asin, dialog)}
+                ${this.renderDraftField('isbn_10', 'ISBN-10', c.isbn_10, dialog)}
+                ${this.renderDraftField('isbn_13', 'ISBN-13', c.isbn_13, dialog)}
+                ${this.renderDraftField('release_date', 'Release date', c.release_date, dialog)}
+                ${this.renderDraftField('edition_format', 'Edition format', c.edition_format, dialog)}
+            </fieldset>`;
+        } else {
+            const status = draft.region_status || '';
+            const confirmed = status === 'confirmed' && draft.confirmed_region;
+            if (!/^[a-z0-9]{10}$/i.test(String(ids.asin || '').trim())) {
+                regionHtml = this.sourceISBNIsShapeValid(ids.isbn)
+                    ? '<div class="edition-region review">This audiobook will be added using its Audiobookshelf ISBN. Verify the source metadata before adding the edition.</div>'
+                    : '<div class="edition-region review">This audiobook has no usable source ASIN or ISBN. Add a valid identifier before creating the edition.</div>';
+            } else if (confirmed) {
+                regionHtml = '<div class="edition-region confirmed">Audible region confirmed automatically.</div>';
+            } else if (status === 'temporarily_unavailable') {
+                regionHtml = '<div class="edition-region review">Region lookup is temporarily unavailable. Refresh the preview to try again, or add the edition and the app will retry region discovery first. The import proceeds only if a region is confirmed.</div>';
+            } else if (status === 'unknown') {
+                regionHtml = '<div class="edition-region review">The Audible region could not be confirmed yet. The app will retry region discovery during creation; the import proceeds only if a region is confirmed.</div>';
+            } else {
+                regionHtml = '<div class="edition-region review">No regional Audible identifier is available yet. The app will retry region discovery during creation; the import proceeds only if a region is confirmed.</div>';
+            }
+            const audnexus = draft.audnexus_details;
+            if (audnexus) {
+                audnexHtml = `<details class="edition-source-section edition-audnex-preview">
+                    <summary>Audnexus details <span class="edition-note">(helps to verify the match)</span></summary>
+                    <div class="book-meta edition-preview">
+                        <span><strong>Title:</strong> ${this.escapeHtml(audnexus.title)}</span>
+                        ${audnexus.author ? `<span><strong>Author:</strong> ${this.escapeHtml(audnexus.author)}</span>` : ''}
+                        ${audnexus.narrator ? `<span><strong>Narrator:</strong> ${this.escapeHtml(audnexus.narrator)}</span>` : ''}
+                        ${audnexus.release_date ? `<span><strong>Release date:</strong> ${this.escapeHtml(audnexus.release_date)}</span>` : ''}
+                        ${audnexus.format_type ? `<span><strong>Format type:</strong> ${this.escapeHtml(audnexus.format_type)}</span>` : ''}
+                    </div>
+                </details>`;
+            }
+        }
+        const blockers = [];
+        if (!draft.eligible) blockers.push(draft.ineligible_reason || 'This item is not eligible for edition creation.');
+        if (audioASINReason) blockers.push(audioASINReason);
+        if (gate.blocked) blockers.push(gate.reason);
+        if (dryRun) blockers.push('This profile is in dry run: no edition can be created and no resync is offered.');
+        if (syncing) blockers.push('A sync is running for this profile; try again when it finishes.');
+        if (dialog.outcome === 'failed') blockers.push('Hardcover returned a failed result after receiving the import. Another create is disabled to avoid submitting it again.');
+        const canConfirm = blockers.length === 0 && !waiting;
+        const audiobookMetadataHtml = !isEbook && !/^[a-z0-9]{10}$/i.test(String(ids.asin || '').trim())
+            ? this.renderAudiobookMetadataPreview(draft.metadata_preview) : '';
+        return `${dryRun ? '<div class="edition-dry-run">Dry run</div>' : ''}
+            ${sourceHtml}${audiobookMetadataHtml}${hardcoverTargetHtml}${audnexHtml}${regionHtml}
+            ${this.renderWarnings(draft)}
+            <form class="edition-form" onsubmit="return false">${editHtml}</form>
+            ${blockers.map(text => `<div class="edition-error" data-blocker>${this.escapeHtml(text)}</div>`).join('')}
+            ${errorHtml}
+            <div class="form-actions edition-create-actions">
+                ${dialog.retryCreate ? `<button type="button" class="btn btn-primary" data-edition-dialog="retry-create" ${canConfirm && !dialog.busy ? '' : 'disabled'}>${waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : 'Retry add edition'}</button>` : `<button type="button" class="btn btn-primary" data-edition-dialog="confirm-create" ${canConfirm && !dialog.busy && dialog.outcome !== 'failed' ? '' : 'disabled'}>${dialog.busy ? 'Creating…' : 'Add edition'}</button>`}
+                <button type="button" class="btn btn-secondary" data-edition-dialog="retry" title="Reload this preview and retry the region/candidate lookup — useful after a temporary lookup failure or if the source metadata changed." ${waiting || dialog.busy ? 'disabled' : ''}>${waiting ? retryLabel : 'Refresh preview'}</button>
+                ${closeButton}
+            </div>`;
+    }
+
+    isAudibleImportDialog(dialog) {
+        return Boolean(dialog?.audibleImport || this.isAudibleImportRecord(dialog?.record));
+    }
+
+    displayedAudibleIdentifier(draft) {
+        if (draft?.region_status !== 'confirmed' || !draft.confirmed_region) return '';
+        const candidate = draft.audible_identifier_candidate || {};
+        const asin = String(candidate.asin || '').trim();
+        return asin ? `${asin}:${String(draft.confirmed_region).trim().toLowerCase()}` : '';
+    }
+
+    audibleImportComparisonRows(draft) {
+        const abs = draft?.source_metadata_preview || draft?.metadata_preview || {};
+        const audible = draft?.audnexus_record || {};
+        const comparison = draft?.audnexus_comparison || {};
+        const joined = values => Array.isArray(values) ? values.filter(value => String(value || '').trim()).join(', ') : '';
+        const rows = [
+            ['title', 'Title', abs.title, audible.title],
+            ['subtitle', 'Subtitle', abs.subtitle, audible.subtitle],
+            ['authors', 'Authors', abs.author, joined(audible.authors)],
+            ['narrators', 'Narrators', abs.narrator, joined(audible.narrators)],
+            ['series', 'Series', abs.series, joined(audible.series)],
+            ['series_position', 'Series position', abs.series_position, audible.series_position],
+            ['publisher', 'Publisher', abs.publisher, audible.publisher],
+            ['release_date', 'Release date', abs.release_date, audible.release_date],
+            ['runtime', 'Runtime', Number(abs.audio_seconds) > 0 ? `${Math.round(Number(abs.audio_seconds))} seconds` : '', Number(audible.runtime_seconds) > 0 ? `${Math.round(Number(audible.runtime_seconds))} seconds` : ''],
+            ['language', 'Language', abs.language, audible.language]
+        ];
+        const hasSeriesValues = [abs.series, audible.series, abs.series_position, audible.series_position]
+            .some(value => value !== null && value !== undefined && String(value).trim() !== '');
+        const hasSubtitleValues = [abs.subtitle, audible.subtitle]
+            .some(value => value !== null && value !== undefined && String(value).trim() !== '');
+        return rows.filter(([key]) => {
+            if (key === 'subtitle') return hasSubtitleValues;
+            if (key === 'series' || key === 'series_position') return hasSeriesValues;
+            return true;
+        }).map(([key, label, absValue, audnexusValue]) => {
+            const status = ['match', 'differs', 'missing'].includes(comparison[key])
+                ? comparison[key] : '';
+            const display = value => String(value ?? '').trim() || '—';
+            const statusLabel = status === 'differs' ? 'Different' : status === 'match' ? 'Match' : status === 'missing' ? 'Missing' : '';
+            return `<div class="audible-comparison-row${status ? ` status-${status}` : ''}" data-comparison="${key}">
+                <strong class="audible-comparison-label">${this.escapeHtml(label)}</strong>
+                <span class="audible-comparison-abs"><span class="audible-comparison-source">Audiobookshelf</span>${this.escapeHtml(display(absValue))}</span>
+                <span class="audible-comparison-audnexus"><span class="audible-comparison-source">Audnexus/Audible</span>${this.escapeHtml(display(audnexusValue))}</span>
+                ${statusLabel ? `<span class="audible-comparison-status">${statusLabel}</span>` : ''}
+            </div>`;
+        }).join('');
+    }
+
+    audibleImportBlockers(dialog, draft) {
+        const blockers = [];
+        const gate = this.editionCapabilityGate(dialog.capability, 'audiobook', draft.audible_identifier_candidate?.asin);
+        if (!draft.eligible) blockers.push(draft.ineligible_reason || 'This item is not eligible for Audible import.');
+        if (draft.region_status !== 'confirmed' || !this.displayedAudibleIdentifier(draft) || !draft.audnexus_record) {
+            blockers.push(draft.region_status === 'temporarily_unavailable'
+                ? 'Audnexus is temporarily unavailable. Retry the preview before confirming this import.'
+                : 'The regional Audnexus record must be confirmed by preview before importing.');
+        }
+        if (gate.blocked) blockers.push(gate.reason);
+        if (Boolean(draft.dry_run || dialog.capability?.dry_run || dialog.runDryRun)) blockers.push('This profile is in dry run: no edition can be created and no resync is offered.');
+        if (this.profileIsSyncing(dialog.profileId)) blockers.push('A sync is running for this profile; try again when it finishes.');
+        return blockers;
+    }
+
+    renderAudibleImportBody(dialog) {
+        const draft = dialog.draft;
+        const waitMs = dialog.retryAt ? Math.max(0, dialog.retryAt - Date.now()) : 0;
+        const waiting = waitMs > 0;
+        const closeButton = `<button type="button" class="btn btn-warning" data-edition-dialog="close" ${dialog.busy ? 'disabled' : ''}>Cancel</button>`;
+        const errorHtml = dialog.error ? `<div class="edition-error" role="alert">${this.escapeHtml(dialog.error)}${this.renderEditionTechnicalDetails(dialog)}</div>` : '';
+        if (dialog.loading) return '<p role="status">Loading Audible import preview…</p>';
+        if (dialog.outcome === 'created' || dialog.outcome === 'transport_unknown') {
+            const openLink = this.renderOpenHardcoverLink(dialog);
+            const created = dialog.outcome === 'created';
+            const title = created ? 'Edition created; match not saved.' : 'The import result is unknown.';
+            const description = created ? dialog.error : (dialog.transportError || 'The server returned no usable confirmation. The import may still have been submitted; check Hardcover before trying again.');
+            const technicalDialog = created ? dialog : { ...dialog, recoveryHttpStatus: dialog.errorHttpStatus };
+            const recoveryAction = created && dialog.recovery?.recoveryToken
+                ? `<button type="button" class="btn btn-primary" data-edition-dialog="check-import" ${dialog.busy || waiting ? 'disabled' : ''}>${waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : dialog.busy ? 'Saving…' : 'Save match'}</button>` : '';
+            return `<div class="edition-warning" role="alert"><strong>${this.escapeHtml(title)}</strong><p>${this.escapeHtml(description)}</p>${this.renderEditionTechnicalDetails(technicalDialog)}</div><div class="form-actions edition-create-actions">${recoveryAction}${openLink}${closeButton}</div>${dialog.checkError ? `<div class="edition-error" role="alert">${this.escapeHtml(dialog.checkError)}</div>` : ''}`;
+        }
+        if (!draft) {
+            const retryLabel = waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : 'Retry preview';
+            return `${errorHtml}<div class="form-actions edition-create-actions"><button type="button" class="btn btn-primary" data-edition-dialog="confirm-create" disabled>Add edition</button><button type="button" class="btn btn-secondary" data-edition-dialog="retry" ${waiting || dialog.busy ? 'disabled' : ''}>${retryLabel}</button>${closeButton}</div>`;
+        }
+        const blockers = this.audibleImportBlockers(dialog, draft);
+        const dryRun = Boolean(draft.dry_run || dialog.capability?.dry_run || dialog.runDryRun);
+        const regionStatus = draft.region_status || 'unknown';
+        const lookupFailed = (draft.warnings || []).some(warning => warning.code === 'audnex_lookup_failed');
+        const regionMessage = regionStatus === 'confirmed'
+            ? 'Audible region confirmed. Review the comparison, then submit to confirm this record.'
+            : regionStatus === 'temporarily_unavailable'
+                ? 'Audnexus lookup is temporarily unavailable. Audible import is unavailable until a regional match can be confirmed.'
+                : lookupFailed
+                    ? 'Audnexus could not verify a regional match for this audiobook. Audible import is unavailable.'
+                    : 'Audnexus could not confirm a matching audiobook. Audible import is unavailable.';
+        const comparisonHtml = draft.audnexus_record
+            ? `<section class="audible-import-comparison" aria-label="Audiobookshelf and Audnexus/Audible comparison">
+                <div class="audible-comparison-heading"><h4>Audiobookshelf</h4><h4>Audnexus/Audible</h4></div>
+                ${this.audibleImportComparisonRows(draft)}
+            </section>` : '';
+        const identifier = this.displayedAudibleIdentifier(draft);
+        const lookupSucceeded = regionStatus === 'confirmed' && Boolean(identifier && draft.audnexus_record);
+        const regionHtml = `<div class="${lookupSucceeded ? 'edition-region confirmed' : 'edition-error'}" role="${lookupSucceeded ? 'status' : 'alert'}">${this.escapeHtml(regionMessage)}${identifier ? `<div><strong>Audible identifier:</strong> ${this.escapeHtml(identifier)}</div>` : ''}</div>`;
+        const retryLabel = waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : 'Retry preview';
+        const retryButton = lookupSucceeded ? '' : `<button type="button" class="btn btn-secondary" data-edition-dialog="retry" ${waiting || dialog.busy ? 'disabled' : ''}>${retryLabel}</button>`;
+        const blockersHtml = blockers
+            .filter(text => !['The regional Audnexus record must be confirmed by preview before importing.', 'Audnexus is temporarily unavailable. Retry the preview before confirming this import.'].includes(text))
+            .map(text => `<div class="edition-error" data-blocker>${this.escapeHtml(text)}</div>`).join('');
+        const canConfirm = blockers.length === 0 && !dialog.busy && !waiting && !dialog.loading;
+        const confirmButton = dialog.retryCreate
+            ? `<button type="button" class="btn btn-primary" data-edition-dialog="retry-create" ${canConfirm ? '' : 'disabled'}>${waiting ? `Retry in ${Math.ceil(waitMs / 1000)}s` : 'Retry add edition'}</button>`
+            : `<button type="button" class="btn btn-primary" data-edition-dialog="confirm-create" ${canConfirm ? '' : 'disabled'}>${dialog.busy ? 'Creating…' : 'Add edition'}</button>`;
+        const fallbackNotice = this.audiobookIdentifierFallbackActionEligible(dialog.record)
+            ? '<div class="edition-warning" role="note">Audible import may select a different Hardcover book. Future syncs will use the imported match. Reading progress and history already saved on the previous Hardcover book will remain there; they are not moved or removed.</div>' : '';
+        return `${dryRun ? '<div class="edition-dry-run">Dry run</div>' : ''}
+            ${regionHtml}${comparisonHtml}${fallbackNotice}${this.renderAudibleImportWarnings(draft)}${blockersHtml}${errorHtml}
+            <div class="form-actions edition-create-actions">
+                ${confirmButton}
+                ${retryButton}
+                ${closeButton}
+            </div>`;
+    }
+
+    // Builds the create POST body from the dialog's current form values.
+    // Only changed fields are sent, except that clearing one ISBN also sends
+    // the displayed counterpart so the server's ISBN correction can retain it.
+    // Audiobook metadata is never sent because the server treats it as
+    // preview-only. The Audible identifier is never user-entered; send it only
+    // when Audiobookshelf and Audnexus already confirmed it. Otherwise the app
+    // retries region discovery before submitting the import.
+    buildEditionCreateBody(dialog, fields, resync) {
+        const body = { run_id: dialog.runId, abs_item_id: String(dialog.record.book_id) };
+        const isEbook = dialog.draft?.reading_format === 'ebook';
+        if (isEbook) {
+            for (const key of ['title', 'subtitle', 'asin', 'isbn_10', 'isbn_13', 'release_date', 'edition_format']) {
+                const field = fields[key];
+                if (field && field.value.trim() !== field.original.trim()) body[key] = field.value.trim();
+            }
+            if (body.isbn_10 === '' && !('isbn_13' in body) && fields.isbn_13) {
+                body.isbn_13 = fields.isbn_13.value.trim();
+            } else if (body.isbn_13 === '' && !('isbn_10' in body) && fields.isbn_10) {
+                body.isbn_10 = fields.isbn_10.value.trim();
+            }
+        } else {
+            const draft = dialog.draft || {};
+            if (this.isAudibleImportDialog(dialog)) {
+                const identifier = this.displayedAudibleIdentifier(draft);
+                if (identifier) {
+                    body.audible_identifier = identifier;
+                    body.audnexus_confirmed = true;
+                }
+            } else {
+                const candidate = draft.audible_identifier_candidate || {};
+                const sourceASIN = draft.source_identifiers?.asin;
+                if (/^[a-z0-9]{10}$/i.test(String(sourceASIN || '').trim())
+                    && draft.region_status === 'confirmed' && candidate.asin && draft.confirmed_region) {
+                    body.audible_identifier = `${candidate.asin}:${draft.confirmed_region}`;
+                }
+            }
+        }
+        if (resync) body.resync = true;
+        return body;
+    }
+
+    readEditionFormFields() {
+        const form = document.querySelector('#edition-modal-content .edition-form');
+        const fields = {};
+        form?.querySelectorAll('input[type="text"]').forEach(input => {
+            fields[input.name] = { value: input.value, original: input.dataset.original || '' };
+        });
+        if (this.editionDialog?.mode === 'create') {
+            this.editionDialog.fieldValues = Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, field.value]));
+        }
+        return fields;
+    }
+
+    async submitEditionCreate() {
+        const dialog = this.editionDialog;
+        if (!dialog || this.editionActionsUnavailableForDialog(dialog) || dialog.mode !== 'create' || !dialog.draft || dialog.busy
+            || ['unconfirmed', 'created', 'transport_unknown', 'failed'].includes(dialog.outcome)) return;
+        if (dialog.retryAt && Date.now() < dialog.retryAt) return;
+        if (this.isAudibleImportDialog(dialog) && this.audibleImportBlockers(dialog, dialog.draft).length) return;
+        dialog.outcome = '';
+        dialog.retryCreate = false;
+        dialog.errorCode = '';
+        dialog.errorHttpStatus = 0;
+        const fields = this.readEditionFormFields();
+        const resync = !dialog.draft.dry_run;
+        const body = this.buildEditionCreateBody(dialog, fields, resync);
+        dialog.submittedBody = { ...body };
+        // Keep an immediate browser marker while the request is in flight.
+        // The server persists the attempt before any catalogue write, so
+        // browser storage availability is no longer a prerequisite for sending.
+        const pending = {
+            ...dialog, outcome: 'transport_unknown', recovery: null,
+            transportError: 'The create request started, but no result was received before the page reloaded. Check Hardcover, then run a new sync before trying again.'
+        };
+        this.savePendingEditionRecovery(pending);
+        dialog.busy = true;
+        dialog.error = '';
+        this.rememberEditionAction(dialog, { outcome: 'transport_unknown', error: pending.transportError });
+        this.showEditionDialog();
+        try {
+            // The server allows up to 65s for this request (editionCreateRequestTimeout),
+            // covering region discovery, the Hardcover write, and an optional resync;
+            // the blanket status-poll timeout is far too short for it.
+            const { response, data } = await this.fetchJsonWithTimeout(this.profileUrl(dialog.profileId, '/edition-drafts/create'), {
+                method: 'POST', credentials: 'include', timeoutMs: 70000,
+                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+            });
+            if (this.editionDialog !== dialog) return;
+            dialog.busy = false;
+            if (response.status === 429) this.startEditionPostRetryWait(dialog, response);
+            const preWriteDenial = this.knownEditionCreatePreWriteDenial(response.status, data);
+            if (response.status === 401) {
+                if (preWriteDenial) this.clearPendingEditionRecovery(dialog.profileId, dialog.runId, dialog.record.book_id);
+                this.closeEditionDialog(); this.handleAuthExpiry(); return;
+            }
+            const validSuccessEnvelope = response.ok && data?.success === true && this.isValidEditionCreateResult(
+                data.data, dialog.record.book_id, dialog.draft.reading_format, dialog.record.hardcover_book_id,
+                this.isAudibleImportDialog(dialog)
+            );
+            if (!validSuccessEnvelope && ['unconfirmed', 'created', 'failed', 'not_submitted'].includes(data?.outcome)) {
+                this.rememberEditionAction(dialog, { ...data, http_status: response.status });
+            }
+            if (validSuccessEnvelope) {
+                dialog.result = data.data;
+                this.saveAddedEditionBookId(dialog.profileId, dialog.runId, dialog.record.book_id);
+                this.clearPendingEditionRecovery(dialog.profileId, dialog.runId, dialog.record.book_id);
+                const open = this.openSummary;
+                if (open?.profileId === dialog.profileId && open.runContext?.runId === dialog.runId) {
+                    open.editionActionRevision = (open.editionActionRevision || 0) + 1;
+                    if (!open.addedEditionBookIds) open.addedEditionBookIds = new Set();
+                    open.addedEditionBookIds.add(String(dialog.record.book_id));
+                    this.refreshEditionActionStates(open);
+                }
+                this.showToast('Edition added. The next sync will use it.', 'success');
+                this.loadStatuses();
+            } else {
+                const outcome = String(data?.outcome || '').toLowerCase();
+                if (outcome === 'unconfirmed') {
+                    dialog.recovery = {
+                        runId: dialog.submittedBody.run_id,
+                        absItemId: dialog.submittedBody.abs_item_id,
+                        audibleIdentifier: data?.data?.audible_identifier || dialog.submittedBody.audible_identifier || '',
+                        recoveryToken: data?.data?.recovery_token || '',
+                        hardcoverBookId: data?.data?.hardcover_book_id || ''
+                    };
+                    dialog.recoveryTitle = data?.data?.title || dialog.record.title || 'this audiobook';
+                    dialog.recoveryBookId = dialog.recovery.hardcoverBookId;
+                    dialog.recoveryHttpStatus = response.status;
+                    dialog.recoveryErrorCode = data?.error_code || '';
+                    dialog.error = '';
+                    if (!dialog.recovery.recoveryToken) {
+                        dialog.outcome = 'transport_unknown';
+                        dialog.errorHttpStatus = response.status;
+                        dialog.errorCode = data?.error_code || '';
+                        dialog.transportError = 'The import result is unknown because this response did not include a recovery token. Inspect Hardcover, then close this dialog and run a new sync to refresh the match before taking further action.';
+                    } else {
+                        dialog.outcome = 'unconfirmed';
+                    }
+                    this.savePendingEditionRecovery(dialog);
+                } else if (outcome === 'created') {
+                    dialog.outcome = 'created';
+                    dialog.recovery = {
+                        runId: dialog.submittedBody.run_id,
+                        absItemId: dialog.submittedBody.abs_item_id,
+                        audibleIdentifier: data?.data?.audible_identifier || dialog.submittedBody.audible_identifier || '',
+                        recoveryToken: data?.data?.recovery_token || '',
+                        hardcoverBookId: data?.data?.hardcover_book_id || ''
+                    };
+                    dialog.recoveryBookId = dialog.recovery?.hardcoverBookId || '';
+                    dialog.recoveryHttpStatus = response.status;
+                    dialog.recoveryErrorCode = data?.error_code || '';
+                    dialog.error = this.apiErrorMessage(data, 'Hardcover created the edition, but the app could not save its local match. Check Hardcover before trying again.');
+                    this.savePendingEditionRecovery(dialog);
+                } else {
+                    const message = this.apiErrorMessage(data, '');
+                    if (!outcome && preWriteDenial) {
+                        dialog.outcome = 'not_submitted';
+                        dialog.errorHttpStatus = response.status;
+                        dialog.errorCode = data?.error?.code || data?.error_code || '';
+                        dialog.error = this.editionCreateErrorMessage(response.status, message || preWriteDenial.message);
+                        dialog.retryCreate = true;
+                        this.rememberEditionAction(dialog, { outcome: 'not_submitted', error: dialog.error,
+                            error_code: dialog.errorCode, http_status: response.status });
+                        this.clearPendingEditionRecovery(dialog.profileId, dialog.runId, dialog.record.book_id);
+                    } else if (!outcome) {
+                        dialog.outcome = 'transport_unknown';
+                        dialog.errorHttpStatus = response.status;
+                        dialog.errorCode = data?.error?.code || data?.error_code || '';
+                        const context = message ? `${this.editionCreateErrorMessage(response.status, message)} ` : `The server returned no usable confirmation (HTTP ${response.status}). `;
+                        dialog.transportError = `${context}The import result is unknown; inspect Hardcover, then run a new sync before trying again.`;
+                        dialog.error = '';
+                        this.savePendingEditionRecovery(dialog);
+                    } else {
+                        dialog.outcome = outcome;
+                        const fallback = response.status === 403 && !message
+                            ? 'The server returned HTTP 403 without a readable explanation. Review the profile access before trying again.'
+                            : this.editionFailureMessage(outcome, response.status);
+                        dialog.editionProblem = this.editionReportDetails(outcome, data);
+                        // Catalogue report guidance is final and self-contained, so it
+                        // omits the generic stale-record hint added for other 409s.
+                        dialog.error = dialog.editionProblem
+                            ? message
+                            : response.status === 403 && !message
+                                ? fallback
+                                : this.editionCreateErrorMessage(response.status, message || fallback);
+                        dialog.errorCode = data?.error_code || '';
+                        dialog.errorHttpStatus = response.status;
+                        dialog.retryCreate = outcome === 'not_submitted';
+                    }
+                    if (['not_submitted', 'failed'].includes(outcome)) this.clearPendingEditionRecovery(dialog.profileId, dialog.runId, dialog.record.book_id);
+                }
+                if (response.status === 409) this.loadStatuses();
+            }
+        } catch (error) {
+            if (this.editionDialog !== dialog) return;
+            dialog.busy = false;
+            dialog.outcome = 'transport_unknown';
+            dialog.transportError = error?.name === 'AbortError' || /timed? ?out/i.test(String(error?.message || ''))
+                ? 'The request timed out before the app received a result.'
+                : 'The request ended before the app received a result.';
+            dialog.error = '';
+            this.savePendingEditionRecovery(dialog);
+        }
+        this.showEditionDialog();
+    }
+
+    editionCreateErrorMessage(status, message) {
+        if (status === 403) return `Permission denied: ${message}`;
+        if (status === 409) return `${message} The record may be stale, or a sync started after this page loaded; refresh and try again.`;
+        return message;
+    }
+
+    knownEditionCreatePreWriteDenial(status, data) {
+        if (data?.outcome) return null;
+        const handlerError = typeof data?.error === 'string' ? data.error : '';
+        const middlewareError = data?.error && typeof data.error === 'object' ? data.error : null;
+        const message = middlewareError?.message;
+        const code = middlewareError?.code;
+        // Match authorizeProfileMetadata and AuthMiddleware.handleAuthError's pre-write envelopes.
+        const handlerMessages = { 401: 'Authentication required', 403: 'Insufficient permissions', 404: 'Sync profile not found' };
+        if (data?.success === false && handlerError === handlerMessages[status]) return { message: handlerError };
+        if (status === 401 && code === 'authentication_required' && typeof message === 'string' && message.trim()) return { message };
+        if (status === 403 && code === 'insufficient_permissions' && message === 'Insufficient permissions') return { message };
+        return null;
+    }
+
+    editionFailureMessage(outcome, status) {
+        if (outcome === 'not_submitted') return 'The import was not submitted to Hardcover. You can safely try again.';
+        if (outcome === 'failed') return 'Hardcover rejected the import. Review the details on Hardcover, then run a new sync before trying again.';
+        if (status === 503) return 'The service returned an unexpected 503 response. The import result is unknown; check Hardcover before trying again.';
+        return `Edition creation failed (${status}). The import result may be unknown; check Hardcover before trying again.`;
+    }
+
+    renderOpenHardcoverLink(dialog) {
+        const url = this.buildHardcoverBookURL({ ...dialog.record, hardcover_book_id: dialog.recoveryBookId || dialog.record.hardcover_book_id });
+        return url ? `<a class="btn btn-secondary" href="${this.escapeHtmlAttribute(url)}" target="_blank" rel="noopener noreferrer">Open Hardcover</a>` : '';
+    }
+
+    renderEditionTechnicalDetails(dialog) {
+        const status = Number(dialog.recoveryHttpStatus || dialog.errorHttpStatus || 0);
+        const code = String(dialog.recoveryErrorCode || dialog.errorCode || '').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 80);
+        if (!status && !code) return '';
+        return `<details class="edition-technical-details"><summary>Technical details</summary><div>${status ? `HTTP ${status}` : ''}${code ? `${status ? ' · ' : ''}Error code: ${this.escapeHtml(code)}` : ''}</div></details>`;
+    }
+
+    // Build report links only from verified positive edition IDs, never URLs
+    // supplied by an API response or restored browser data.
+    editionReportDetails(outcome, data) {
+        const code = String(data?.error_code || '');
+        if (outcome !== 'failed' || !['hardcover_edition_wrong_format', 'hardcover_audible_mapping_missing'].includes(code)) return null;
+        const editionId = String(data?.data?.hardcover_edition_id ?? '');
+        if (!/^\d+$/.test(editionId) || Number(editionId) <= 0) return null;
+        return { editionId, editionURL: `https://hardcover.app/editions/${editionId}`, mappingMissing: code === 'hardcover_audible_mapping_missing' };
+    }
+
+    renderEditionReport(dialog) {
+        const details = dialog.editionProblem;
+        const title = details.mappingMissing ? 'Hardcover edition is missing its Audible mapping' : 'Hardcover returned a non-audiobook edition';
+        const message = dialog.error || (details.mappingMissing
+            ? `Hardcover returned edition ${details.editionId} without a confirmed regional Audible mapping. The match was not saved.`
+            : `Hardcover returned existing edition ${details.editionId}, which is not an audiobook. The match was not saved.`);
+        const correction = details.mappingMissing
+            ? 'ask for the regional Audible identifier to be linked to this audiobook edition'
+            : 'ask for its format to be changed to Audiobook';
+        return `<div class="edition-error" role="alert"><strong>${title}</strong>
+            <p>${this.escapeHtml(message)}</p>
+            <p>On the Hardcover edition page, sign in and use <strong>Report</strong> to ${correction}. Run a new sync after Hardcover corrects the catalogue.</p>
+            ${this.renderEditionTechnicalDetails(dialog)}</div>
+            <div class="form-actions edition-create-actions"><a class="btn btn-primary" href="${this.escapeHtmlAttribute(details.editionURL)}" target="_blank" rel="noopener noreferrer" data-report-edition>Report a problem on Hardcover</a><button type="button" class="btn btn-warning" data-edition-dialog="close">Close</button></div>`;
+    }
+
+    renderEditionImportUnconfirmed(dialog) {
+        if (!dialog.recovery?.recoveryToken) {
+            const bookLink = this.renderOpenHardcoverLink(dialog);
+            return `<div class="edition-warning" role="alert"><strong>Hardcover’s import result is still unconfirmed</strong>
+                <p>No recovery token was returned, so the app cannot check this import safely. Inspect Hardcover, then close this dialog and run a new sync to refresh the match before taking further action.</p>
+                ${this.renderEditionTechnicalDetails(dialog)}</div>
+                <div class="form-actions edition-create-actions">${bookLink}<button type="button" class="btn btn-warning" data-edition-dialog="close">Close</button></div>`;
+        }
+        const openLink = this.renderOpenHardcoverLink(dialog);
+        const submittedTitle = dialog.recoveryTitle || dialog.record.title || 'this audiobook';
+        const technical = this.renderEditionTechnicalDetails(dialog);
+        const waitMs = Math.max(0, (dialog.retryAt || 0) - Date.now());
+        return `<div class="edition-warning" role="alert"><strong>Hardcover’s import result is still unconfirmed</strong>
+            <p>The request for “${this.escapeHtml(submittedTitle)}” was submitted, but the app could not confirm the result. Hardcover may still be processing it. Check the import status before trying again.</p>
+            ${technical}</div>
+            <div class="form-actions edition-create-actions"><button type="button" class="btn btn-primary" data-edition-dialog="check-import" ${dialog.busy || waitMs > 0 || !dialog.recovery?.recoveryToken ? 'disabled' : ''}>${waitMs > 0 ? `Retry in ${Math.ceil(waitMs / 1000)}s` : dialog.busy ? 'Checking…' : 'Check import status'}</button>${openLink}<button type="button" class="btn btn-warning" data-edition-dialog="close">Close</button></div>
+            ${dialog.checkError ? `<div class="edition-error" role="alert">${this.escapeHtml(dialog.checkError)}</div>` : ''}`;
+    }
+
+    async checkEditionImport() {
+        const dialog = this.editionDialog;
+        const recovery = dialog?.recovery;
+        if (!dialog || this.editionActionsUnavailableForDialog(dialog) || dialog.mode !== 'create' || !['unconfirmed', 'created'].includes(dialog.outcome) || !recovery?.recoveryToken || dialog.busy) return;
+        if (dialog.retryAt && Date.now() < dialog.retryAt) return;
+        dialog.busy = true;
+        dialog.checkError = '';
+        this.showEditionDialog();
+        const payload = {
+            run_id: recovery.runId,
+            abs_item_id: recovery.absItemId,
+            audible_identifier: recovery.audibleIdentifier
+        };
+        if (recovery.recoveryToken) payload.recovery_token = recovery.recoveryToken;
+        try {
+            const { response, data } = await this.fetchJsonWithTimeout(this.profileUrl(dialog.profileId, '/edition-drafts/check-import'), {
+                method: 'POST', credentials: 'include', timeoutMs: 30000,
+                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+            });
+            if (this.editionDialog !== dialog) return;
+            dialog.busy = false;
+            if (response.status === 429) this.startEditionPostRetryWait(dialog, response);
+            if (response.status === 401) { this.closeEditionDialog(); this.handleAuthExpiry(); return; }
+            if (['unconfirmed', 'created', 'failed'].includes(data?.outcome)) {
+                this.rememberEditionAction(dialog, { ...data, http_status: response.status });
+            }
+            if (response.ok && data?.success === true && this.isValidEditionCreateResult(
+                data.data, recovery.absItemId, dialog.draft?.reading_format || dialog.record.format,
+                recovery.hardcoverBookId || dialog.record.hardcover_book_id, this.isAudibleImportDialog(dialog)
+            )) {
+                dialog.result = data.data;
+                dialog.outcome = 'created';
+                this.saveAddedEditionBookId(dialog.profileId, recovery.runId, recovery.absItemId);
+                const open = this.openSummary;
+                if (open?.profileId === dialog.profileId && open.runContext?.runId === recovery.runId) {
+                    open.editionActionRevision = (open.editionActionRevision || 0) + 1;
+                    if (!open.addedEditionBookIds) open.addedEditionBookIds = new Set();
+                    open.addedEditionBookIds.add(String(recovery.absItemId));
+                    this.refreshEditionActionStates(open);
+                }
+                this.showToast('Edition added. The next sync will use it.', 'success');
+                this.loadStatuses();
+            } else if (String(data?.outcome || '').toLowerCase() === 'unconfirmed') {
+                recovery.audibleIdentifier = data?.data?.audible_identifier || recovery.audibleIdentifier;
+                recovery.recoveryToken = data?.data?.recovery_token || recovery.recoveryToken;
+                dialog.recoveryHttpStatus = response.status;
+                dialog.recoveryErrorCode = data?.error_code || '';
+                dialog.checkError = this.apiErrorMessage(data, 'Hardcover has not confirmed the import yet. It may still be processing; check again later.');
+                this.savePendingEditionRecovery(dialog);
+            } else if (String(data?.outcome || '').toLowerCase() === 'failed') {
+                dialog.outcome = 'failed';
+                dialog.recovery = null;
+                dialog.recoveryHttpStatus = 0;
+                dialog.recoveryErrorCode = '';
+                dialog.errorHttpStatus = response.status;
+                dialog.errorCode = data.error_code || '';
+                dialog.error = this.apiErrorMessage(data, 'Hardcover confirmed that the import failed. Review the edition details before taking another action.');
+                dialog.editionProblem = this.editionReportDetails('failed', data);
+                dialog.checkError = '';
+                this.clearPendingEditionRecovery(dialog.profileId, recovery.runId, recovery.absItemId);
+            } else if (
+                String(data?.outcome || '').toLowerCase() === 'not_submitted'
+                && ['edition_recovery_invalid', 'edition_create_conflict'].includes(String(data?.error_code || '').toLowerCase())
+            ) {
+                const serverMessage = this.apiErrorMessage(data, 'The recovery check is no longer valid.');
+                dialog.outcome = 'transport_unknown';
+                dialog.recovery = null;
+                dialog.recoveryHttpStatus = 0;
+                dialog.recoveryErrorCode = '';
+                dialog.checkError = '';
+                dialog.errorCode = data.error_code;
+                dialog.errorHttpStatus = response.status;
+                dialog.transportError = `${serverMessage} Open Hardcover to inspect the result, then close this dialog and run a new sync to refresh the match. This status check submitted no new import.`;
+                this.rememberEditionAction(dialog, { outcome: 'transport_unknown', error: dialog.transportError,
+                    error_code: dialog.errorCode, http_status: response.status });
+                this.savePendingEditionRecovery(dialog);
+            } else {
+                dialog.checkError = this.apiErrorMessage(data, `Could not check the import status (HTTP ${response.status}).`);
+            }
+        } catch (error) {
+            if (this.editionDialog !== dialog) return;
+            dialog.busy = false;
+            dialog.checkError = 'The status check did not finish. No new import was submitted; you can check again later.';
+        }
+        if (dialog.result) this.clearPendingEditionRecovery(dialog.profileId, recovery.runId, recovery.absItemId);
+        this.showEditionDialog();
+    }
+
+    pendingEditionRecoveryKey(profileId, runId, bookId) {
+        const userId = this.currentUser?.id ? String(this.currentUser.id) : (this.authEnabled ? 'authenticated' : 'anonymous');
+        return `abs-hardcover-pending-edition:${encodeURIComponent(userId)}:${encodeURIComponent(String(profileId))}:${encodeURIComponent(String(runId))}:${encodeURIComponent(String(bookId))}`;
+    }
+
+    editionRequestLabel(saved) {
+        if (saved.outcome === 'failed') return 'Review edition request';
+        if (saved.outcome === 'not_submitted') return 'Retry add edition';
+        return 'Resolve pending edition request';
+    }
+
+    rememberEditionAction(dialog, action) {
+        const open = this.openSummary;
+        if (!dialog.submittedBody || open?.profileId !== dialog.profileId || open.runContext?.runId !== dialog.runId) return;
+        const record = open.records?.get(String(dialog.record.book_id));
+        if (record) {
+            open.editionActionRevision = (open.editionActionRevision || 0) + 1;
+            open.records.set(String(record.book_id), { ...record,
+                edition_action: { ...action, submitted_body: { ...dialog.submittedBody } } });
+            this.refreshEditionActionStates(open);
+        }
+    }
+
+    // Run details carry the durable server result. Session storage only covers
+    // a request whose response has not reached this browser yet.
+    editionRequestState(record, open) {
+        const action = record?.edition_action;
+        const body = action?.submitted_body;
+        if (action && ['unconfirmed', 'created', 'transport_unknown', 'failed', 'not_submitted'].includes(action.outcome)
+            && body && String(body.run_id) === String(open.runContext?.runId)
+            && String(body.abs_item_id) === String(record.book_id)) {
+            const data = action.data || {};
+            const recoverable = ['unconfirmed', 'created'].includes(action.outcome);
+            return {
+                outcome: action.outcome, submittedBody: body, error: action.error || '',
+                errorCode: action.error_code || '', errorHttpStatus: action.http_status || 0,
+                recoveryHttpStatus: recoverable ? action.http_status || 0 : 0,
+                recoveryErrorCode: recoverable ? action.error_code || '' : '',
+                recoveryBookId: data.hardcover_book_id || record.hardcover_book_id,
+                recovery: recoverable ? {
+                    runId: body.run_id, absItemId: body.abs_item_id,
+                    audibleIdentifier: data.audible_identifier || body.audible_identifier || '',
+                    recoveryToken: data.recovery_token || '',
+                    hardcoverBookId: data.hardcover_book_id || record.hardcover_book_id
+                } : null,
+                editionProblem: this.editionReportDetails(action.outcome, action),
+                transportError: action.outcome === 'transport_unknown' ? action.error || 'The import result is unknown. Inspect Hardcover, then run a new sync before trying again.' : '',
+                fieldValues: Object.fromEntries(['title', 'subtitle', 'asin', 'isbn_10', 'isbn_13', 'release_date', 'edition_format']
+                    .filter(key => typeof body[key] === 'string').map(key => [key, body[key]]))
+            };
+        }
+        return this.loadPendingEditionRecovery(open.profileId, open.runContext?.runId, record.book_id);
+    }
+
+    isValidEditionCreateResult(data, absItemId, readingFormat, hardcoverBookId, allowResolvedBookId = false) {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+        const positiveId = value => /^\d+$/.test(String(value ?? '')) && Number(value) > 0;
+        return String(data.abs_item_id ?? '') === String(absItemId)
+            && String(data.reading_format ?? '').toLowerCase() === String(readingFormat ?? '').toLowerCase()
+            && ['created', 'loaded', 'reused', 'existing'].includes(String(data.status ?? '').toLowerCase())
+            && positiveId(data.hardcover_book_id)
+            && positiveId(data.hardcover_edition_id)
+            && (allowResolvedBookId || (positiveId(hardcoverBookId) && String(data.hardcover_book_id) === String(hardcoverBookId)));
+    }
+
+    loadPendingEditionRecovery(profileId, runId, bookId) {
+        this.pendingEditionRecoveries ||= new Map();
+        const key = this.pendingEditionRecoveryKey(profileId, runId, bookId);
+        if (this.pendingEditionRecoveries.has(key)) return this.pendingEditionRecoveries.get(key);
+        try {
+            const raw = window.sessionStorage?.getItem(key);
+            if (!raw) return null;
+            const saved = JSON.parse(raw);
+            const recovery = saved?.recovery;
+            const body = saved?.submittedBody;
+            const outcome = saved?.outcome || 'unconfirmed';
+            if (!['unconfirmed', 'created', 'transport_unknown'].includes(outcome)
+                || !body || String(body.run_id) !== String(runId) || String(body.abs_item_id) !== String(bookId)) return null;
+            if (outcome === 'unconfirmed' && !recovery?.recoveryToken) {
+                saved.outcome = 'transport_unknown';
+                saved.recovery = null;
+                saved.errorHttpStatus ||= saved.recoveryHttpStatus || 0;
+                saved.errorCode ||= saved.recoveryErrorCode || '';
+                saved.transportError = 'The import result is unknown because this saved request has no recovery token. Inspect Hardcover, then run a new sync to refresh the match before taking further action.';
+                return saved;
+            }
+            if (outcome !== 'transport_unknown' && recovery && (
+                typeof recovery.recoveryToken !== 'string'
+                || typeof recovery.audibleIdentifier !== 'string' || !recovery.audibleIdentifier
+                || String(recovery.runId) !== String(runId) || String(recovery.absItemId) !== String(bookId)
+                || (body.audible_identifier && String(body.audible_identifier) !== recovery.audibleIdentifier))) {
+                saved.recovery = null;
+            }
+            return saved;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    savePendingEditionRecovery(dialog) {
+        if (!dialog?.submittedBody || (!dialog.recovery && dialog.outcome !== 'transport_unknown')) return;
+        this.pendingEditionRecoveries ||= new Map();
+        const key = this.pendingEditionRecoveryKey(dialog.profileId, dialog.runId, dialog.record.book_id);
+        const saved = {
+            recovery: dialog.recovery || null, submittedBody: dialog.submittedBody,
+            title: dialog.recoveryTitle || dialog.record.title || '', draft: dialog.draft || null,
+                outcome: dialog.outcome || 'unconfirmed', error: dialog.error || '',
+                recoveryBookId: dialog.recoveryBookId || '',
+                transportError: dialog.transportError || '', errorHttpStatus: dialog.errorHttpStatus || 0,
+            errorCode: dialog.errorCode || '', recoveryHttpStatus: dialog.recoveryHttpStatus || 0,
+            recoveryErrorCode: dialog.recoveryErrorCode || ''
+        };
+        this.pendingEditionRecoveries.set(key, saved);
+        try {
+            if (!window.sessionStorage) return;
+            const serialized = JSON.stringify(saved);
+            window.sessionStorage.setItem(key, serialized);
+        } catch (_) { /* Recovery remains available for the life of this dialog. */ }
+    }
+
+    clearPendingEditionRecovery(profileId, runId, bookId) {
+        this.pendingEditionRecoveries?.delete(this.pendingEditionRecoveryKey(profileId, runId, bookId));
+        try {
+            window.sessionStorage?.removeItem(this.pendingEditionRecoveryKey(profileId, runId, bookId));
+        } catch (_) { /* Storage can be unavailable in private browsing contexts. */ }
+    }
+
+    renderCreateResult(result) {
+        const created = String(result.status || '').toLowerCase();
+        const outcome = ['reused', 'existing', 'loaded'].includes(created)
+            ? 'An existing Hardcover edition was reused.' : 'The Hardcover edition was created.';
+        let resyncHtml = '';
+        if (result.resync) {
+            const r = result.resync;
+            const resyncMessage = !r.attempted ? 'Resync was not attempted'
+                : r.outcome === 'skipped' ? 'Read status was not synced because this book was skipped'
+                : r.outcome === 'needs_review' ? 'Read status was not synced because the match still needs review'
+                : r.outcome === 'not_found' ? 'Read status was not synced because no matching Hardcover edition was found'
+                : r.outcome === 'would_sync' ? 'Read status was not synced because this was a dry run'
+                : 'Resync finished';
+            resyncHtml = r.error
+                ? `<div class="edition-error" data-resync-error>Edition saved, but the resync failed: ${this.escapeHtml(r.error)}</div>`
+                : `<div class="edition-note" data-resync>${resyncMessage}${r.reason ? ` (${this.escapeHtml(r.reason)})` : ''}.</div>`;
+        }
+        return `<div class="edition-success" role="status">${outcome} The match is saved for the next sync.
+            ${result.hardcover_title ? `<p><strong>Hardcover book:</strong> ${this.escapeHtml(result.hardcover_title)}</p>` : ''}
+            <div class="book-meta"><span><strong>Hardcover book ID:</strong> ${this.escapeHtml(result.hardcover_book_id || '')}</span><span><strong>Edition ID:</strong> ${this.escapeHtml(result.hardcover_edition_id || '')}</span>${result.status ? `<span><strong>Status:</strong> ${this.escapeHtml(result.status)}</span>` : ''}</div></div>
+            ${resyncHtml}
+            <div class="form-actions edition-create-actions"><button type="button" class="btn btn-warning" data-edition-dialog="close">Close</button></div>`;
+    }
+
+    async openForgetDialog(bookId) {
+        if (this.editionDialog?.mode === 'create' && this.editionDialog.busy) return;
+        const open = this.openSummary;
+        const record = open?.records?.get(String(bookId));
+        if (!open || !record || this.isViewer() || open.runContext?.editionActionsUnavailable || !this.isMatchedRecord(record)) return;
+        if (this.profileIsSyncing(open.profileId)) return;
+        this.closeEditionDialog();
+        const dialog = {
+            mode: 'forget', profileId: open.profileId, runId: open.runContext?.runId, record, capability: null,
+            loading: true, busy: false, error: '', result: null
+        };
+        this.editionDialog = dialog;
+        this.showEditionDialog();
+        try {
+            const { response, data } = await this.fetchJsonWithTimeout(this.profileUrl(dialog.profileId, '/edition-capability'), { credentials: 'include' });
+            if (this.editionDialog !== dialog) return;
+            if (response.ok && data?.success) dialog.capability = data.data;
+        } catch (_) {
+            // If the capability check is unavailable, let the server decide.
+        }
+        if (this.editionDialog !== dialog) return;
+        dialog.loading = false;
+        this.showEditionDialog();
+    }
+
+    renderForgetBody(dialog) {
+        const record = dialog.record;
+        const dryRun = Boolean(dialog.capability?.dry_run);
+        const syncing = this.profileIsSyncing(dialog.profileId);
+        if (dialog.result) {
+            const message = dialog.result.association_removed
+                ? 'The saved match was forgotten. The next sync will run normal matching for this item; it may select the same edition again if Hardcover has not changed.'
+                : dialog.result.dry_run && dialog.result.previous_resolution
+                    ? 'No changes were made because this profile is in dry run; the saved match was retained.'
+                    : 'No saved match was stored for this item, so nothing changed.';
+            return `<div class="edition-success" role="status">${message}</div>
+                <div class="form-actions"><button type="button" class="btn btn-secondary" data-edition-dialog="close">Close</button></div>`;
+        }
+        return `${dryRun ? '<div class="edition-dry-run">Dry run</div>' : ''}
+            ${dialog.loading ? '<p role="status">Checking this profile…</p>' : ''}
+            <div class="book-meta"><span><strong>Current Hardcover book:</strong> ${this.escapeHtml(record.hardcover_book_id)}</span>${record.edition_id ? `<span><strong>Current edition:</strong> ${this.escapeHtml(record.edition_id)}</span>` : ''}</div>
+            <p>If a saved match exists, this removes only that match and this app's sync checkpoint for the item. Nothing is deleted from Hardcover. The next sync reruns normal matching and may select the same edition again if Hardcover has not changed. If no saved match exists, forgetting is a no-op.</p>
+            ${dryRun ? '<div class="edition-error" data-blocker>Forgetting a match is disabled while this profile is in dry run.</div>' : ''}
+            ${syncing ? '<div class="edition-error" data-blocker>A sync is running for this profile; try again when it finishes.</div>' : ''}
+            ${dialog.error ? `<div class="edition-error" role="alert">${this.escapeHtml(dialog.error)}</div>` : ''}
+            <div class="form-actions">
+                <button type="button" class="btn btn-primary" data-edition-dialog="confirm-forget" ${dialog.loading || dryRun || syncing || dialog.busy ? 'disabled' : ''}>${dialog.busy ? 'Forgetting…' : 'Forget match'}</button>
+                <button type="button" class="btn btn-secondary" data-edition-dialog="close">Cancel</button>
+            </div>`;
+    }
+
+    async submitForget() {
+        const dialog = this.editionDialog;
+        if (!dialog || this.editionActionsUnavailableForDialog(dialog) || dialog.mode !== 'forget' || dialog.loading || dialog.busy) return;
+        dialog.busy = true;
+        dialog.error = '';
+        this.showEditionDialog();
+        try {
+            const { response, data } = await this.fetchJsonWithTimeout(
+                this.profileUrl(dialog.profileId, `/edition-associations/${encodeURIComponent(dialog.record.book_id)}`),
+                { method: 'DELETE', credentials: 'include' });
+            if (this.editionDialog !== dialog) return;
+            dialog.busy = false;
+            if (response.status === 401) { this.closeEditionDialog(); this.handleAuthExpiry(); return; }
+            if (response.ok && data?.success) {
+                dialog.result = data.data || {};
+                this.loadStatuses();
+            } else {
+                dialog.error = response.status === 409
+                    ? `${this.apiErrorMessage(data, 'A sync is in progress.')} A sync may have started after this page loaded; try again when it finishes.`
+                    : this.apiErrorMessage(data, `Forgetting the match failed (${response.status}).`);
+                if (response.status === 409) this.loadStatuses();
+            }
+        } catch (error) {
+            if (this.editionDialog !== dialog) return;
+            dialog.busy = false;
+            dialog.error = `The request did not finish: ${error.message}`;
+        }
+        this.showEditionDialog();
     }
 
     async handleAddProfile(event) {
@@ -1799,6 +3325,7 @@ class SyncProfileApp {
                 sync_want_to_read: formData.get('sync_want_to_read') === 'on',
                 process_unread_books: formData.get('process_unread_books') === 'on',
                 sync_owned: formData.get('sync_owned') === 'on',
+                ownership_recheck_days: Number(formData.get('ownership_recheck_days') ?? 30),
                 include_ebooks: formData.get('include_ebooks') === 'on',
                 dry_run: formData.get('dry_run') === 'on',
                 test_book_filter: '',
@@ -1926,6 +3453,7 @@ class SyncProfileApp {
         document.getElementById('edit-sync-want-to-read').checked = this.toBool(config.sync_want_to_read, true);
         document.getElementById('edit-process-unread-books').checked = this.toBool(config.process_unread_books, true);
         document.getElementById('edit-sync-owned').checked = this.toBool(config.sync_owned, true);
+        document.getElementById('edit-ownership-recheck-days').value = config.ownership_recheck_days ?? 30;
         const includeEbooksEl = document.getElementById('edit-include-ebooks');
         if (includeEbooksEl) {
             includeEbooksEl.checked = this.toBool(config.include_ebooks, false);
@@ -1980,6 +3508,7 @@ class SyncProfileApp {
                 sync_want_to_read: formData.get('sync_want_to_read') === 'on',
                 process_unread_books: formData.get('process_unread_books') === 'on',
                 sync_owned: formData.get('sync_owned') === 'on',
+                ownership_recheck_days: Number(formData.get('ownership_recheck_days') ?? 30),
                 include_ebooks: formData.get('include_ebooks') === 'on',
                 dry_run: formData.get('dry_run') === 'on',
                 test_book_filter: '',

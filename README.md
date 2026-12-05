@@ -66,7 +66,12 @@ Existing single-profile setups are **automatically migrated** on first startup:
 | `PUT` | `/api/profiles/{id}` | Update profile |
 | `DELETE` | `/api/profiles/{id}` | Delete profile |
 | `PUT` | `/api/profiles/{id}/config` | Update profile configuration |
+| `GET` | `/api/profiles/{id}/edition-capability` | Report separate ebook and audiobook edition-write capability evidence |
 | `GET` | `/api/profiles/{id}/runs/{runId}/details` | Get book-level details for a retained sync run |
+| `GET` | `/api/profiles/{id}/edition-drafts/source/{itemID}` | Prepare a read-only edition draft from an Audiobookshelf item |
+| `POST` | `/api/profiles/{id}/edition-drafts/create` | Create an edition from a verified needs-review sync record |
+| `POST` | `/api/profiles/{id}/edition-drafts/check-import` | Check an Audible import and save its verified match |
+| `DELETE` | `/api/profiles/{id}/edition-associations/{itemID}` | Forget the saved Hardcover match for one Audiobookshelf item |
 | `POST` | `/api/profiles/{id}/sync` | Start sync |
 | `DELETE` | `/api/profiles/{id}/sync` | Cancel sync |
 | `GET` | `/api/status` | All profile statuses |
@@ -77,9 +82,114 @@ The Sync Status page shows the current run for each profile, including its
 progress and outcome counts. Select **View Details** to see the books in each
 category. Each result includes its Audiobookshelf cover, format, and series
 position when available, and its title links to the Audiobookshelf library
-item. Known Hardcover books link to Hardcover; a needs-review result instead
-shows the Hardcover candidate's series when available and links the candidate
-title, its ASIN to Audible, and its ISBN to a Goodreads search.
+item. Known Hardcover books link to Hardcover; a needs-review result shows the
+Hardcover candidate's series when available and links the candidate title. A
+candidate's published year is retained when Hardcover provides a usable release
+date, including when the title search omits it. An unmatched audiobook with a
+usable Audible ASIN is marked `audible_import_available` and has no Hardcover
+candidate. The Audiobookshelf ASIN links to Audible, and its ISBN links to a
+Goodreads search. Hardcover candidate identifiers are omitted because no
+matching edition has been confirmed.
+
+#### Add an edition, import by Audible ASIN, or forget a match from View Details
+
+After a sync finishes or is canceled, open **View Details**:
+
+- **Add edition** appears on eligible needs-review books. It adds or reuses an
+  edition on the Hardcover candidate, or opens **Import by Audible ASIN** when
+  the reason is `audible_import_available` and no candidate is selected.
+- **Import Audible edition** appears on synced, already-current, or skipped audiobooks
+  matched by ISBN or edition ASIN when they have a valid Audiobookshelf ASIN.
+  It opens the same **Import by Audible ASIN** workflow.
+
+The Audible import preview compares the Audiobookshelf item with its regional
+Audnexus record. When no Hardcover book is selected, the app first checks whether
+the confirmed title — and, when the publisher catalog provides it, the exact
+author — matches exactly one existing Hardcover book and attaches the import to
+that book, so an existing work is not duplicated by an unmapped Audible ASIN.
+Only when no unambiguous existing book exists does the import use the reviewed
+regional ASIN to resolve its target. Review that the
+record identifies the item. The app discovers the region from Audiobookshelf and Audnexus and
+shows the `ASIN:region` as read-only text. The identifier cannot be changed in
+the modal. If the Audnexus lookup fails, the modal shows an error and a
+**Retry preview** button while **Add edition** stays disabled. A successful
+lookup hides the retry button.
+Selecting **Add edition** confirms the displayed record and starts the import;
+there is no separate confirmation checkbox. The action stays unavailable until
+Audnexus confirms the region, and waits out any requested retry delay. Creating
+editions requires profile edit access and a Hardcover token with
+`write:catalog:append` access.
+
+Preview retries, edition-creation retries, and import-status checks wait for
+server-provided `Retry-After` delays when the service is busy.
+
+Permission results are retained for the profile and token while the app is
+running. Use **Refresh permissions** in View Details after granting token
+scopes; changing the token also clears the result. Pending Audible imports
+are checked with increasing waits of up to five seconds to conserve API
+requests, and the immediate resync reuses freshly verified data.
+
+Review the read-only preview before adding or reusing a Hardcover edition.
+Audiobook metadata cannot be edited. With a selected Hardcover book, a valid
+Audiobookshelf ASIN (10 ASCII letters or digits) uses regional Audible import
+on that book. If the source ASIN is absent or malformed, the selected-book
+workflow can insert an audiobook edition from the read-only Audiobookshelf
+ISBN preview. Failed Audible discovery or import never falls back to ISBN
+edition insertion. Ebooks need an ASIN or ISBN and allow detail corrections. After an
+Audible import, the dialog shows the returned Hardcover book and edition.
+For ISBN and edition-ASIN fallback matches, the import preview explains that
+Audible import may select a different Hardcover book. Future syncs use the
+imported match; reading progress and history on the previous Hardcover book
+remain there and are not moved or removed.
+After success, **Hardcover Edition Added** remains visible when reopening run
+details, and the app resyncs that book's reading progress. If resync fails, the
+edition remains added; run another sync to retry progress updates.
+
+You can preview in dry run, but cannot add editions or forget matches. Wait for
+an active sync to finish before making changes. If the book's Audiobookshelf
+metadata has changed since the displayed run, run a new sync first.
+
+Audible imports are confirmed only when Hardcover returns a regional Audible
+mapping to the same audiobook edition. A `loaded` or `created` status alone is
+not enough: Hardcover may reuse an existing edition without adding its mapping.
+The app waits up to 30 seconds for confirmation, then keeps the import available
+for read-only recovery. During the first five minutes after
+submission, a missing mapping remains unconfirmed; use **Check import status**
+again without resubmitting the import. After that grace period, a recovery check
+verifies the returned edition and reports a final mapping problem without saving
+a match. Use **Report a problem on Hardcover** to open that edition and submit a
+**Report** asking Hardcover to link the regional Audible identifier, then run a
+new sync after the catalogue is corrected. A new sync can also find a mapping
+that appears after the final report.
+
+The create response warns when the exact regional Audnexus title confirmed
+before an unanchored import differs from the Audiobookshelf title. The
+confirmed Audnexus comparison snapshot is saved with the match and retained for
+read-only recovery.
+
+If an import submitted from the dialog cannot be confirmed, follow its recovery
+guidance:
+
+- Use **Check import status** when available to confirm a regional Audible import and
+  save its match without submitting it again. The recovery link is valid for 48
+  hours; after it expires, inspect Hardcover before running a new sync. Retry a
+  check if it temporarily fails; run a sync afterward to update reading progress.
+- If no status check is available, including for an uncertain ebook or
+  ISBN-based audiobook insertion, open Hardcover to inspect the book, then run a
+  new sync. Avoid submitting another create while its outcome is unknown,
+  including after a page reload.
+- Use **Retry add edition** when the dialog confirms nothing was submitted.
+  Restore access or wait for the displayed service/quota limit before retrying.
+
+Hardcover can return an existing non-audiobook edition for an Audible identifier
+that is also an ISBN-10, or for an ISBN-only audiobook insertion. The app does
+not save that edition as the match and reports a format conflict with a link to
+the edition. Report the format problem on Hardcover, then run a new sync after
+the catalogue is corrected.
+
+Matched books offer **Forget match** to clear this app's saved match. Nothing is
+deleted from Hardcover. The next sync searches again and may find the same
+edition if the catalogue has not changed.
 
 Each processed book is counted once as `synced`, `already_current`, `skipped`,
 `needs_review`, `not_found`, `failed`, or dry-run `would_sync`. A total of zero
@@ -107,6 +217,158 @@ history return `404`. Clients can filter `book_outcomes` for `needs_review`,
 `not_found`, and `failed` records. `last_attempted_at` includes dry-run,
 failed, and canceled attempts; `last_successful_at` is updated only by a
 successful non-dry-run completion.
+
+### Read-only edition draft
+
+`GET /api/profiles/{id}/edition-drafts/source/{itemID}` previews Audiobookshelf
+metadata without calling Hardcover. For audiobooks, it compares source values
+with the regional Audnexus record. The Sync Status UI discovers the region
+automatically; API clients can use `audible_identifier=ASIN:region` to preview
+a corrected identifier. An unavailable record can be retried.
+Ebooks may use an ASIN or ISBN. See [OpenAPI](docs/openapi.yaml) for request
+validation, fields, warnings, and retry guidance. Use a trusted Audiobookshelf
+URL and enable authentication when exposing the API beyond localhost.
+
+### Create an edition
+
+`POST /api/profiles/{id}/edition-drafts/create` adds or reuses an edition for a
+needs-review item from a completed or canceled run. It requires profile edit
+access and a Hardcover token with `write:catalog:append` access. Sync never
+creates catalogue editions automatically.
+
+- **Import by Audible ASIN** applies to `audible_import_available` audiobooks.
+  The UI discovers the region automatically and requires confirmation of the
+  displayed Audnexus record. API clients submit its `audible_identifier` with
+  `audnexus_confirmed: true`. The import resolves the Hardcover book and
+  edition without a selected book or title/author candidate.
+- **Selected-book audiobooks** keep the existing regional Audible workflow.
+  When the source ASIN is absent or malformed, an ISBN can be used to insert
+  an audiobook edition. Audiobook metadata is read-only.
+- **Ebooks** use the selected Hardcover book and allow edition corrections.
+
+Creation rechecks the source item, saves the verified match for later syncs,
+and is unavailable during a sync or in dry run. Set `"resync": true` to update
+reading progress immediately; a resync failure does not undo creation.
+
+If an import result is uncertain or its local match could not be saved, use
+`POST /api/profiles/{id}/edition-drafts/check-import` with the returned recovery
+details. This checks and saves the existing import without submitting creation
+again. If recovery is unavailable, inspect Hardcover before retrying.
+See [OpenAPI](docs/openapi.yaml) for request and response details.
+
+The standalone `edition create` command also supports **Import by Audible
+ASIN**, with interactive confirmation or `--confirm-audnexus`. Supply an ABS
+item ID to compare its metadata and save the verified match.
+
+### Edition capability
+
+`GET /api/profiles/{id}/edition-capability` checks whether the profile's Hardcover
+token permits adding ebook editions, ISBN-based audiobook editions, or
+regional Audible audiobook imports. It requires profile write access and does
+not change the Hardcover catalogue. API clients receive
+`audiobook_isbn` for ISBN-based audiobook insertion; it uses the same
+permission check as `ebook`. The `audiobook` result covers regional Audible
+imports.
+
+Results are cached per profile and token without automatic expiry while the
+app is running. View Details checks them on demand; sync startup does not
+probe them. `POST /api/profiles/{id}/edition-capability/refresh` checks both
+permissions again and requires profile write access. **Refresh permissions**
+in View Details calls this route. Changing the token clears cached evidence.
+
+Hardcover-side scope changes or token revocation do not clear this local
+cache. After changing permissions, refresh them before relying on the displayed
+result. A cached allowed result does not override Hardcover's authorization:
+a revoked token can still fail an edition write. API clients can call the
+refresh route above. The standalone `edition create` CLI uses a fresh client
+for each invocation and does not use the server's permission cache; after
+correcting a confirmed permission denial, rerun the command with the current
+token. For an uncertain write result, inspect Hardcover before retrying.
+
+A confirmed permission denial disables **Add edition**. An inconclusive check
+allows an attempt, but does not guarantee success. Dry run skips the permission
+check and never creates an edition. See [OpenAPI](docs/openapi.yaml) for response
+fields and [capability evidence](docs/implementations/edition-capability-evidence.md)
+for implementation details.
+
+### Matching and saved editions
+
+Sync checks a saved local match first. Otherwise, audiobook matching tries:
+
+1. An exact regional Audible `book_mappings` entry.
+2. ISBN, including its valid ISBN-10/ISBN-13 counterpart.
+3. An exact audiobook `editions.asin` match for legacy Hardcover data.
+
+A lookup error or conflicting result blocks lower-priority matching. If all
+identifier searches miss for a valid ASIN (10 ASCII letters or digits), the
+book becomes `needs_review` with reason `audible_import_available`. Audiobooks
+without a valid ASIN may use title/author review candidates. Ebook matching
+continues to try Kindle edition ASIN before ISBN.
+Technical lookup failures use a stable reason summary; upstream diagnostic
+details remain available in the outcome's error field and application logs.
+
+Sync saves regional Audible matches, ebook identifier matches, and verified
+ISBN matches for audiobooks without an ASIN. Audiobook ISBN matches with an
+ASIN and audiobook edition-ASIN fallbacks are temporary: each processed sync
+resolves them again, while progress checkpoints prevent repeat writes to an
+unchanged target. Automatic audiobook ISBN matches are confirmed by repeating
+only the ISBN lookup that found the match, including its ISBN-10 or ISBN-13 form.
+Confirmation does not repeat Audible mapping or edition-ASIN searches; a later
+sync still checks for new mappings for temporary matches. If the audiobook ISBN
+match disappears during confirmation, sync reports a lookup failure and retries
+on a later run instead of offering Audible import. Ebook matches retain their
+existing second lookup before saving.
+
+For unread audiobooks, `process_unread_books` enables matching and attention-list
+entries. `sync_want_to_read` separately enables setting matched books to
+**Want to Read**. With unread processing disabled, sync skips these books before
+matching, regardless of the want-to-read setting.
+
+Synced and already-current books show a plain `Match method:` label:
+
+| Label | Meaning |
+| --- | --- |
+| **Audible ASIN** | Regional Audible mapping, including Audible imports. |
+| **Edition ASIN** | Ebook matched or added using an edition ASIN. |
+| **Edition ASIN (temporary)** | Last-choice audiobook edition-ASIN fallback. |
+| **ISBN** | ISBN match or edition addition, including saved matches. |
+| **ISBN (temporary)** | Audiobook ISBN fallback when the source has an ASIN. |
+| **Title and author** | Candidate requiring manual review. |
+| **Unknown** | Original matching method is unavailable. |
+
+Saved matches keep the same label. Edition additions use their submitted
+identifier category, and Audible imports use **Audible ASIN**.
+
+Eligible audiobook ISBN and edition-ASIN fallback rows offer **Import Audible
+edition** as described above. After a verified import, the returned book,
+edition, and regional Audible identifier replace the local match and old
+progress checkpoints are invalidated. Historical sync outcomes and counts
+remain unchanged.
+
+Saved matches live in the CLI or profile sync state and survive restarts when
+that file is kept. Use **Forget match** to request a fresh match. Normal sync
+only reads the Hardcover catalogue; audiobook edition creation never writes
+the ABS Audible ASIN to `editions.asin`. Dry run can reuse an existing match
+but does not save or forget one. See [MIGRATION.md](MIGRATION.md) for upgrade
+behavior.
+
+A saved match is reused only while the item's source identifiers and reading
+format still match. ISBN punctuation and surrounding ASIN whitespace alone do
+not invalidate it. Incremental sync may skip an otherwise unchanged item
+before checking identifiers, so an identifier-only change is handled the next
+time that item is processed. If sync gets an error that could mean the saved
+edition is gone, it checks the edition with a fresh Hardcover read and removes
+the association only when the edition is confirmed absent.
+
+Use `DELETE /api/profiles/{id}/edition-associations/{itemID}` to remove one
+profile's saved match and incremental checkpoint. The next sync follows its
+normal matching order and may find the same edition again if the catalogue has
+not changed. The action never deletes Hardcover data. During dry run it leaves
+the saved match and checkpoint in place. It returns `409` while that profile
+is syncing or its state file is busy. See [OpenAPI](docs/openapi.yaml) for the
+response and authorization details. Removing a match from a legacy profile
+state file migrates it to the current schema; see [MIGRATION.md](MIGRATION.md)
+before downgrading.
 
 ### Environment Variables (Multi-Profile)
 
@@ -204,12 +466,14 @@ The project follows standard Go project layout:
 ### 📚 Core Sync Features
 - **Full Library Sync**: Syncs your entire Audiobookshelf library with Hardcover
 - **Smart Status Management**: Automatically sets "Want to Read", "Currently Reading", and "Read" status based on progress
-- **Ownership Tracking**: Marks synced books as "owned" to distinguish from wishlist items
+- **Ownership Tracking**: Marks synced books as "owned" to distinguish from wishlist items. A confirmed result is remembered with the saved match for `sync.ownership_recheck_days` (default: 30 days; `0` checks whenever ownership is reconciled); changing the Hardcover token or loading older state requires a fresh check when ownership is next reconciled
 - **Incremental Sync**: Efficient state-based syncing to only process changed books
   - Tracks sync state between runs
   - Configurable minimum change threshold
   - Checkpoints changed state after each processed book (except dry runs); each run still scans the library from the beginning
   - For books that would be newly matched, an item explicitly marked finished or computed at 100% progress without `finished_at` is excluded from Hardcover matching until a finished date is available. This fix applies to new matches and does not repair existing reads created with the old sync-time synthetic date.
+  - Full sync and edition resync preserve historical finish dates and reread history. Failed date repairs retry after a restart; dry runs preview pending repairs without making changes. Hardcover's summary date may take time to refresh. Previously incorrect dates are not automatically fixed.
+  - Pending repairs may overwrite manual date changes. Deleted books or reading-history entries are skipped during recovery so they do not block future syncs.
 
 - **Smart Caching**: Intelligent caching of author/narrator lookups with cross-role discovery
 - **Enhanced Progress Detection**: Uses `/api/me` endpoint for accurate finished book detection, preventing false re-read scenarios
@@ -230,10 +494,12 @@ The project follows standard Go project layout:
 
 ### Prerequisites
 
-- Go 1.21 or later
+- Go 1.26 or later
 - Docker (optional, for containerized deployment)
 - Audiobookshelf instance with API access
-- Hardcover API token
+- Hardcover API token with `read:library`, `read:catalog`, `read:lists`,
+  `read:me`, `write:library`, and `write:catalog:append`
+  ([create a token with these scopes](https://hardcover.app/account/api/keys/new?scope=read%3Alibrary+read%3Acatalog+write%3Alibrary+read%3Alists+read%3Ame+write%3Acatalog%3Aappend)).
 
 ### Local Development
 
@@ -297,7 +563,7 @@ The application will automatically migrate settings from the old `app` section t
 
 - [Docker](https://docs.docker.com/engine/install/) installed on your system
 - [Docker Compose](https://docs.docker.com/compose/install/) (recommended for the main sync service)
-- [Hardcover API token](#getting-started) (requires scopes: `read:library`, `read:catalog`, `read:lists`, `read:me`, `write:library` — [create one with this link](https://hardcover.app/account/api/keys/new?scope=read%3Alibrary+read%3Acatalog+write%3Alibrary+read%3Alists+read%3Ame))
+- [Hardcover API token](#prerequisites) with all required scopes — [create one with this link](https://hardcover.app/account/api/keys/new?scope=read%3Alibrary+read%3Acatalog+write%3Alibrary+read%3Alists+read%3Ame+write%3Acatalog%3Aappend).
 - (Optional) [Audiobookshelf](https://www.audiobookshelf.org/) URL and token if using the sync service
 
 
@@ -552,6 +818,7 @@ logging:
 audiobookshelf:
   url: "https://your-audiobookshelf-instance.com"
   token: "your-audiobookshelf-token"
+  network_trust: "allow_private"
 
 # Hardcover configuration
 hardcover:
@@ -564,9 +831,10 @@ hardcover:
 # Sync settings
 sync:
   sync_interval: "1h"
-  minimum_progress: 0.01  # Minimum progress threshold (0.0 to 1.0)
+  minimum_progress: 0.01  # Minimum progress threshold (0.0 to 1.0). Audiobooks with positive progress below it skip Hardcover requests; zero-progress books may still match when process_unread_books is enabled for attention or want-to-read handling
   sync_want_to_read: true  # Sync books with 0% progress as "Want to Read"
   sync_owned: true        # Mark synced books as owned in Hardcover
+  ownership_recheck_days: 30  # Reuse ownership confirmations for this many days; 0 checks every time ownership is processed
   include_ebooks: false    # Include ebook-only Audiobookshelf items in sync
   process_unread_books: false  # Process books with 0% progress for mismatches and want-to-read status
   preserve_dnf: true      # Preserve books marked as "Did Not Finish" in Hardcover
@@ -640,6 +908,19 @@ paths:
   mismatch_output_dir: "./mismatches"  # Directory for mismatch reports
 ```
 
+`audiobookshelf.network_trust` is a deployment-wide setting; profile owners
+cannot change it. `allow_private` is the default and permits self-hosted
+Audiobookshelf addresses, including LAN, loopback, shared overlay, and IPv6
+unique-local addresses, over HTTP or HTTPS.
+`public_only` permits public addresses over HTTPS and is intended for
+deployments where profile owners are less trusted. Set it with
+`AUDIOBOOKSHELF_NETWORK_TRUST` or the YAML value above. Unsupported values are
+configuration errors. The base URL must be absolute HTTP or HTTPS; connection
+and redirect destinations are checked against the selected mode. Hosts with
+both allowed and disallowed DNS addresses are rejected entirely. Requests
+connect directly and do not use `HTTP_PROXY`, `HTTPS_PROXY`, or
+`NO_PROXY`, since proxy-side DNS resolution would bypass these checks.
+
 #### Environment Variables
 
 **Multi-User Mode (v3.0.0+)** - Recommended:
@@ -651,6 +932,7 @@ paths:
 | `LOG_LEVEL` | Logging level | `info` | `debug`, `warn`, `error` |
 | `LOG_FORMAT` | Log output format | `json` | `json`, `text` |
 | `HARDCOVER_BASE_URL` | Hardcover GraphQL API base URL | `https://api.hardcover.app/v1/graphql` | `https://api.hardcover.app/v1/graphql` |
+| `AUDIOBOOKSHELF_NETWORK_TRUST` | Audiobookshelf destination policy (`allow_private` or `public_only`) | `allow_private` | `public_only` |
 | `RATE_LIMIT_RATE` | Minimum time between Hardcover API requests | unset | `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | unset | `1` |
 
@@ -681,6 +963,9 @@ The application supports two distinct operating modes controlled by the `enable_
 - `ENABLE_WEB_UI`: Enable/disable web UI (`true`/`false`, default: `false`)
 - `AUDIOBOOKSHELF_URL`: Audiobookshelf server URL (required)
 - `AUDIOBOOKSHELF_TOKEN`: Audiobookshelf API token (required for single-user mode)
+- `AUDIOBOOKSHELF_NETWORK_TRUST`: Deployment-wide ABS destination policy
+  (`allow_private` by default or `public_only`)
+- `AUDIOBOOKSHELF_AUDNEXUS_REGION`: Legacy Audnexus setting; used as the default region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`.
 - `HARDCOVER_TOKEN`: Hardcover API token (required for single-user mode)
 
 #### Config File
@@ -704,16 +989,23 @@ hardcover:
 | `CONFIG_PATH` | Path to config file | - | `./config.yaml` |
 | `AUDIOBOOKSHELF_URL` | URL of your AudiobookShelf instance | `audiobookshelf.url` | Legacy mode only |
 | `AUDIOBOOKSHELF_TOKEN` | AudiobookShelf API token | `audiobookshelf.token` | Legacy mode only |
+| `AUDIOBOOKSHELF_AUDNEXUS_REGION` | Legacy Audnexus setting | `audiobookshelf.audnexus_region` | Fallback region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`; carried into the default profile during single-user config migration. |
 | `HARDCOVER_TOKEN` | Hardcover API token | `hardcover.token` | Legacy mode only |
 | `HARDCOVER_BASE_URL` | Hardcover API base URL | `hardcover.base_url` | Override default endpoint |
 | `RATE_LIMIT_RATE` | Min time between requests | `rate_limit.rate` | e.g. `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | `rate_limit.max_concurrent` | e.g. `1` |
 | `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy mode only |
+| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Legacy mode only; set per profile in service mode |
 | `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Legacy mode only |
 | `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Legacy mode only |
 | `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Legacy mode only |
 
-> **💡 Tip**: For new installations, use the multi-user web interface instead of environment variables. Legacy environment variables are automatically migrated to the multi-user database on first startup.
+> **💡 Tip**: Set `sync_config.audnexus_region` on each profile for sync, draft, and create lookups. When a profile has no region preference, these fall back to the legacy `audiobookshelf.audnexus_region` setting, which is also carried into the default profile when a single-user config is migrated.
+
+The profile region preference chooses the first marketplace to check, not the ASIN's
+assumed origin. Profile configuration updates preserve omitted settings;
+explicit `false` updates a boolean, and an empty `audnexus_region` clears the
+preference.
 
 #### Volume Mounts
 
@@ -817,39 +1109,30 @@ The project includes several utility tools to help with specific tasks:
 
 ### Edition Tool
 
-The `edition-tool` helps create and manage audiobook editions in Hardcover.
+The `edition` command supports adding an edition to a selected Hardcover book
+and **Import by Audible ASIN**, which imports without selecting a Hardcover
+book first. Ebooks are inserted as ebook editions on the selected book. It can
+also save the match for an Audiobookshelf item so the next sync uses the new
+edition.
 
 ```bash
 # Build the tool
 make build-tools
 
-# Show help
-./bin/edition-tool help
+# Create an edition from a mismatch export or JSON file
+./bin/edition --config ./config.yaml create --input edition.json
 
-# Create an edition interactively
-./bin/edition-tool create --interactive
-
-# Create an edition prepopulated with data from Hardcover
-./bin/edition-tool create --prepopulated
-
-# Create an edition from a JSON template file
-./bin/edition-tool create --file path/to/edition-template.json
+# Also save the match for this Audiobookshelf item in sync.state_file
+./bin/edition --config ./config.yaml create --input edition.json --abs-item-id li_123
 ```
+
+See [cmd/edition/README.md](cmd/edition/README.md) for input fields, regions,
+state files, and results.
 
 ### Image Tool
 
-The `image-tool` allows you to upload and attach cover images to books and editions in Hardcover.
-
-```bash
-# Upload an image to a book
-./bin/image-tool upload --url "https://example.com/cover.jpg" --book "hardcover-book-id" 
-
-# Upload an image to an edition
-./bin/image-tool upload --url "https://example.com/cover.jpg" --edition "hardcover-edition-id" --description "Audiobook Cover"
-
-# Using a custom config file
-./bin/image-tool --config /path/to/config.yaml --url "https://example.com/cover.jpg" --book "hardcover-book-id"
-```
+Cover upload is currently unsupported and disabled. `image-tool` reports this
+explicitly and does not upload or attach cover images.
 
 ### Hardcover Lookup
 
@@ -911,7 +1194,17 @@ If sync reports:
 
 it means the app could not confidently match your AudiobookShelf item to a specific Hardcover audiobook edition.
 
-Important: The web UI currently shows this warning but does not include a one-click "link edition" action yet.
+For ebooks, sync checks the ISBN recorded in Audiobookshelf and, when its
+checksum permits conversion, the corresponding ISBN-10 or ISBN-13 form. It
+matches only ebook editions. For audiobooks, a valid 10-character source ASIN
+is authoritative and ISBN is not tried if the ASIN lookup fails. If the source
+ASIN is missing or malformed, sync can search by ISBN. When title/author search
+finds the book, use **Add edition** in View Details to resolve it; with no valid
+source ASIN, an available ISBN can create an audiobook edition.
+
+The web UI does not include a one-click "link edition" action. API clients can
+request a read-only draft for an Audiobookshelf item using the profile-scoped
+edition-draft endpoint listed above.
 
 Use this workflow:
 
@@ -929,7 +1222,7 @@ Use this workflow:
   - **Missing ASIN/ISBN in AudiobookShelf**: Add/correct identifiers, then re-run sync.
   - **Book exists, edition missing in Hardcover**:
     - Create the edition manually on Hardcover, or
-    - Use `edition-tool` with a generated mismatch JSON/template.
+    - Use the `edition` command with the generated mismatch JSON.
   - **Book missing in Hardcover**: Create the book and audiobook edition in Hardcover, then re-run sync.
   - **Token issue**: Generate a new Hardcover token and update configuration.
 
@@ -937,21 +1230,27 @@ Use this workflow:
   - Re-run sync after your metadata or Hardcover updates.
   - The mismatch warning should disappear once the correct edition can be matched.
 
-#### Using `edition-tool` for faster fixes
+#### Using `edition` for faster fixes
 
 ```bash
 # Build tools
 make build-tools
 
-# Inspect commands
-./bin/edition-tool help
+# Preview without changing Hardcover
+./bin/edition --config ./config.yaml --dry-run create --input path/to/mismatch.json
 
-# Create edition interactively
-./bin/edition-tool create --interactive
-
-# Create edition from JSON template/mismatch data
-./bin/edition-tool create --file path/to/edition-template.json
+# Create the edition and save the match for the next sync
+./bin/edition --config ./config.yaml create --input path/to/mismatch.json
 ```
+
+Mismatch exports include `abs_item_id`, so the second command saves the match
+in `sync.state_file`. For a web-service profile, pass that profile's state file
+with `--state-file`. Without an item ID, no match is saved, and an audiobook
+import that reused an existing edition may still need review after the next
+sync.
+If a submitted ASIN or ISBN differs from the ABS item, the
+command requires `--confirm-identifier-correction` before creating and saving
+the match. Check the ABS item and Hardcover book before confirming.
 
 Tip: Always review JSON data before creating editions to avoid linking to the wrong book/edition.
 

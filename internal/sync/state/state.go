@@ -7,31 +7,200 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audnex"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/audnexregion"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/isbn"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
 )
 
 const DefaultStateFile = "./data/sync_state.json"
 
 // CurrentVersion is the explicit state schema version written by Save. Legacy
-// v1 files only carried retired timestamp metadata; v2 and unversioned files
-// with Books use the current checkpoint shape and need no field conversion.
-const CurrentVersion = "3.0"
+// v1 files only carried retired timestamp metadata; v2/v3 and unversioned
+// files retain their checkpoint shape and need no field conversion.
+const CurrentVersion = "4.0"
 
 type State struct {
-	Version string          `json:"version"`
-	Books   map[string]Book `json:"books,omitempty"`
-	mu      sync.RWMutex    `json:"-"`
-	dirty   bool            `json:"-"`
+	Version              string                             `json:"version"`
+	Books                map[string]Book                    `json:"books,omitempty"`
+	PendingFinishedDates map[string]FinishedDateRestoration `json:"pendingFinishedDates,omitempty"`
+	mu                   sync.RWMutex                       `json:"-"`
+	dirty                bool                               `json:"-"`
+}
+
+// FinishedDateRestoration preserves completion dates across Hardcover's status
+// mutation, which can replace an existing read's finished_at with today's date.
+// Dates includes every existing read; an empty string represents null finished_at.
+type FinishedDateRestoration struct {
+	ABSItemID string           `json:"absItemId"`
+	Dates     map[int64]string `json:"dates"`
+}
+
+// SetFinishedDateRestoration records an intent that must be saved before changing status.
+func (s *State) SetFinishedDateRestoration(userBookID string, itemID string, dates map[int64]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.PendingFinishedDates == nil {
+		s.PendingFinishedDates = make(map[string]FinishedDateRestoration)
+	}
+	copied := make(map[int64]string, len(dates))
+	for id, date := range dates {
+		copied[id] = date
+	}
+	s.PendingFinishedDates[userBookID] = FinishedDateRestoration{ABSItemID: itemID, Dates: copied}
+	s.dirty = true
+}
+
+// GetFinishedDateRestoration returns a copy so callers cannot mutate state without locking.
+func (s *State) GetFinishedDateRestoration(userBookID string) (map[int64]string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	intent, ok := s.PendingFinishedDates[userBookID]
+	copied := make(map[int64]string, len(intent.Dates))
+	for id, date := range intent.Dates {
+		copied[id] = date
+	}
+	return copied, ok
+}
+
+// HasFinishedDateRestoration keeps incomplete repairs eligible for incremental sync.
+func (s *State) HasFinishedDateRestoration(itemID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, intent := range s.PendingFinishedDates {
+		if intent.ABSItemID == itemID {
+			return true
+		}
+	}
+	return false
+}
+
+// GetItemFinishedDateRestorations returns independently owned date maps for an ABS item.
+func (s *State) GetItemFinishedDateRestorations(itemID string) map[string]map[int64]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	result := make(map[string]map[int64]string)
+	for userBookID, intent := range s.PendingFinishedDates {
+		if intent.ABSItemID != itemID {
+			continue
+		}
+		dates := make(map[int64]string, len(intent.Dates))
+		for id, date := range intent.Dates {
+			dates[id] = date
+		}
+		result[userBookID] = dates
+	}
+	return result
+}
+
+// ClearFinishedDateRestoration removes an intent only after its dates are verified.
+func (s *State) ClearFinishedDateRestoration(userBookID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.PendingFinishedDates[userBookID]; ok {
+		delete(s.PendingFinishedDates, userBookID)
+		s.dirty = true
+	}
 }
 
 type Book struct {
-	LastProgress       float64 `json:"lastProgress"`
-	LastUpdated        int64   `json:"lastUpdated"`
-	Status             string  `json:"status,omitempty"`
-	UserBookID         string  `json:"userBookID,omitempty"`
-	HasProgressSeconds bool    `json:"hasProgressSeconds,omitempty"`
+	LastProgress       float64      `json:"lastProgress"`
+	LastUpdated        int64        `json:"lastUpdated"`
+	Status             string       `json:"status,omitempty"`
+	UserBookID         string       `json:"userBookID,omitempty"`
+	HasProgressSeconds bool         `json:"hasProgressSeconds,omitempty"`
+	Association        *Association `json:"association,omitempty"`
+}
+
+// Association records a confirmed mapping from one Audiobookshelf item to a
+// Hardcover book and edition. It is stored with that item's checkpoint so a
+// checkpoint cannot persist independently from its association.
+type Association struct {
+	ABSItemID               string               `json:"absItemId"`
+	SourceASIN              string               `json:"sourceAsin,omitempty"`
+	SourceISBN10            string               `json:"sourceIsbn10,omitempty"`
+	SourceISBN13            string               `json:"sourceIsbn13,omitempty"`
+	Correction              string               `json:"correction,omitempty"`
+	RegionalExternalID      string               `json:"regionalExternalId,omitempty"`
+	AudnexusConfirmedRegion string               `json:"audnexusConfirmedRegion,omitempty"`
+	AudnexusConfirmedAt     time.Time            `json:"audnexusConfirmedAt,omitzero"`
+	AudnexusAudit           *AudnexusAuditRecord `json:"audnexusAudit,omitempty"`
+	HardcoverBookID         string               `json:"hardcoverBookId"`
+	HardcoverEditionID      string               `json:"hardcoverEditionId"`
+	ReadingFormat           string               `json:"readingFormat"`
+	Provenance              string               `json:"provenance"`
+	// OwnershipVerifiedAt is the Unix time Hardcover's Owned list was last
+	// confirmed to include this book and edition. It lets the next syncs skip the
+	// ownership request, and is dropped with the association when it is replaced
+	// or forgotten.
+	OwnershipVerifiedAt int64 `json:"ownershipVerifiedAt,omitempty"`
+	// OwnershipTokenFingerprint scopes a confirmation to the Hardcover account
+	// that produced it. It stores a SHA-256 fingerprint, never the raw token.
+	OwnershipTokenFingerprint string `json:"ownershipTokenFingerprint,omitempty"`
+}
+
+// AudnexusAuditRecord preserves the normalized source fields shown for review
+// when an unanchored Audible import is submitted. Keeping this snapshot with a
+// pending action and its eventual association makes recovery auditable without
+// replacing the original review with a later Audnexus response.
+type AudnexusAuditRecord struct {
+	ASIN           string   `json:"asin,omitempty"`
+	Title          string   `json:"title,omitempty"`
+	Subtitle       string   `json:"subtitle,omitempty"`
+	Authors        []string `json:"authors,omitempty"`
+	Narrators      []string `json:"narrators,omitempty"`
+	Series         []string `json:"series,omitempty"`
+	SeriesPosition string   `json:"series_position,omitempty"`
+	Publisher      string   `json:"publisher,omitempty"`
+	ReleaseDate    string   `json:"release_date,omitempty"`
+	RuntimeSeconds int      `json:"runtime_seconds,omitempty"`
+	Language       string   `json:"language,omitempty"`
+	CoverURL       string   `json:"cover_url,omitempty"`
+}
+
+// NewAudibleImportAssociation creates the durable match recorded after a
+// confirmed unanchored Audible import has been read back from Hardcover.
+func NewAudibleImportAssociation(item *models.AudiobookshelfBook, result *hardcover.RegionalAudiobookResult, correction string, confirmedAt time.Time) (Association, error) {
+	if item == nil || item.ID == "" || item.ReadingFormat() != models.ReadingFormatAudiobook {
+		return Association{}, fmt.Errorf("an Audiobookshelf audiobook item is required")
+	}
+	if result == nil || result.BookID <= 0 || result.EditionID <= 0 ||
+		(result.Status != hardcover.RegionalAudiobookLoaded && result.Status != hardcover.RegionalAudiobookCreated) ||
+		result.ReadingFormatID != models.ReadingFormatID(models.ReadingFormatAudiobook) {
+		return Association{}, fmt.Errorf("a verified regional Hardcover audiobook result is required")
+	}
+	externalID := strings.ToUpper(strings.TrimSpace(result.RegionalExternalID))
+	parts := strings.Split(externalID, ":")
+	if len(parts) != 2 {
+		return Association{}, fmt.Errorf("a confirmed regional Audible identifier is required")
+	}
+	asin, validASIN := audnex.CanonicalASIN(parts[0])
+	region := strings.ToLower(strings.TrimSpace(parts[1]))
+	if !validASIN || !audnexregion.IsRegion(region) {
+		return Association{}, fmt.Errorf("a confirmed regional Audible identifier is required")
+	}
+	canonicalExternalID := asin + ":" + region
+	if !strings.EqualFold(strings.TrimSpace(result.RegionalExternalID), canonicalExternalID) {
+		return Association{}, fmt.Errorf("the verified regional Audible identifier did not match the requested identifier")
+	}
+	if confirmedAt.IsZero() {
+		return Association{}, fmt.Errorf("the Audnexus confirmation time is required")
+	}
+	sourceASIN, sourceISBN10, sourceISBN13 := SourceIdentifiers(item.Media.Metadata.ASIN, item.Media.Metadata.ISBN)
+	return Association{
+		ABSItemID: item.ID, SourceASIN: sourceASIN, SourceISBN10: sourceISBN10, SourceISBN13: sourceISBN13,
+		Correction: strings.TrimSpace(correction), RegionalExternalID: canonicalExternalID,
+		AudnexusConfirmedRegion: region, AudnexusConfirmedAt: confirmedAt.UTC(),
+		HardcoverBookID: strconv.Itoa(result.BookID), HardcoverEditionID: strconv.Itoa(result.EditionID),
+		ReadingFormat: models.ReadingFormatAudiobook, Provenance: "audible_import_unanchored",
+	}, nil
 }
 
 func NewState() *State {
@@ -54,10 +223,10 @@ func LoadState(path string) (*State, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("failed to parse state: %w", err)
 	}
-	if state.Version != "" && state.Version != "1.0" && state.Version != "2.0" && state.Version != CurrentVersion {
+	if state.Version != "" && state.Version != "1.0" && state.Version != "2.0" && state.Version != "3.0" && state.Version != CurrentVersion {
 		return nil, fmt.Errorf("unsupported state version %q", state.Version)
 	}
-	// Unversioned legacy Books files and v1/v2 checkpoint files are compatible
+	// Unversioned legacy Books files and v1/v2/v3 checkpoint files are compatible
 	// with the current shape. Normalize their in-memory version so the next
 	// persistence writes an explicit current schema version. v1 timestamp-only
 	// files intentionally remain empty so the first run rebuilds checkpoints.
@@ -164,6 +333,208 @@ func resolveStatePath(path string) (string, error) {
 
 	base, components := splitStatePath(absPath)
 	return resolveStatePathComponents(base, components, make(map[string]struct{}), 0)
+}
+
+// SourceIdentifiers splits an Audiobookshelf item's reported ASIN and ISBN
+// into an association's source identifier fields. The ISBN is recorded as
+// ISBN-10 when it normalizes to ten characters and otherwise as ISBN-13. A
+// malformed or empty ISBN keeps its reported value so a later source
+// correction invalidates the association.
+func SourceIdentifiers(rawASIN, rawISBN string) (asin, isbn10, isbn13 string) {
+	asin = strings.TrimSpace(rawASIN)
+	rawISBN = strings.TrimSpace(rawISBN)
+	if len(isbn.Normalize(rawISBN)) == 10 {
+		return asin, rawISBN, ""
+	}
+	return asin, "", rawISBN
+}
+
+// EditionIdentifierProvenance records the primary identifier submitted to the
+// non-regional edition workflow. Ebook ASINs take precedence over ISBNs;
+// audiobook edition insertion uses ISBNs rather than Audible ASINs.
+func EditionIdentifierProvenance(readingFormat, submittedASIN string) string {
+	if strings.EqualFold(strings.TrimSpace(readingFormat), models.ReadingFormatEbook) {
+		if _, valid := audnex.CanonicalASIN(submittedASIN); valid {
+			return string(hardcover.ASINMatchEditionASIN)
+		}
+	}
+	return "isbn"
+}
+
+// SetAssociation stores a confirmed Hardcover resolution with the ABS item's
+// base checkpoint. Checkpoint updates preserve this field, and atomic Save
+// persists both together.
+func (s *State) SetAssociation(association Association) error {
+	if strings.TrimSpace(association.ABSItemID) == "" {
+		return fmt.Errorf("association ABS item ID is required")
+	}
+	if strings.TrimSpace(association.HardcoverBookID) == "" || strings.TrimSpace(association.HardcoverEditionID) == "" {
+		return fmt.Errorf("association Hardcover book and edition IDs are required")
+	}
+	association.AudnexusAudit = cloneAudnexusAuditRecord(association.AudnexusAudit)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	book := s.Books[association.ABSItemID]
+	if book.Association != nil {
+		// Provenance describes how the match was confirmed, not a different
+		// match or account. Preserve ownership when only this metadata changes.
+		previous := *book.Association
+		previous.OwnershipVerifiedAt = association.OwnershipVerifiedAt
+		previous.OwnershipTokenFingerprint = association.OwnershipTokenFingerprint
+		previous.Provenance = association.Provenance
+		if sameAssociation(previous, association) {
+			association.OwnershipVerifiedAt = book.Association.OwnershipVerifiedAt
+			association.OwnershipTokenFingerprint = book.Association.OwnershipTokenFingerprint
+			if sameAssociation(*book.Association, association) {
+				return nil
+			}
+		}
+	}
+	book.Association = &association
+	s.Books[association.ABSItemID] = book
+	s.dirty = true
+	return nil
+}
+
+// GetAssociation returns the confirmed association stored for an ABS item.
+func (s *State) GetAssociation(itemID string) (Association, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	book, exists := s.Books[itemID]
+	if !exists || book.Association == nil {
+		return Association{}, false
+	}
+	association := *book.Association
+	association.AudnexusAudit = cloneAudnexusAuditRecord(association.AudnexusAudit)
+	return association, true
+}
+
+func sameAssociation(left, right Association) bool {
+	leftAudit, rightAudit := left.AudnexusAudit, right.AudnexusAudit
+	left.AudnexusAudit, right.AudnexusAudit = nil, nil
+	return left == right && sameAudnexusAuditRecord(leftAudit, rightAudit)
+}
+
+func sameAudnexusAuditRecord(left, right *AudnexusAuditRecord) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.ASIN == right.ASIN && left.Title == right.Title && left.Subtitle == right.Subtitle &&
+		slices.Equal(left.Authors, right.Authors) && slices.Equal(left.Narrators, right.Narrators) &&
+		slices.Equal(left.Series, right.Series) && left.SeriesPosition == right.SeriesPosition &&
+		left.Publisher == right.Publisher && left.ReleaseDate == right.ReleaseDate &&
+		left.RuntimeSeconds == right.RuntimeSeconds && left.Language == right.Language && left.CoverURL == right.CoverURL
+}
+
+func cloneAudnexusAuditRecord(record *AudnexusAuditRecord) *AudnexusAuditRecord {
+	if record == nil {
+		return nil
+	}
+	clone := *record
+	clone.Authors = append([]string(nil), record.Authors...)
+	clone.Narrators = append([]string(nil), record.Narrators...)
+	clone.Series = append([]string(nil), record.Series...)
+	return &clone
+}
+
+// RecordOwnershipVerified remembers that the Hardcover account identified by
+// tokenFingerprint's SHA-256 fingerprint had the item's saved book and edition
+// on its Owned list at the given time. It does nothing when the item has no
+// association for exactly that book and edition.
+func (s *State) RecordOwnershipVerified(itemID, hardcoverBookID, hardcoverEditionID, tokenFingerprint string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	book, exists := s.Books[itemID]
+	if !exists || book.Association == nil ||
+		book.Association.HardcoverBookID != hardcoverBookID || book.Association.HardcoverEditionID != hardcoverEditionID {
+		return
+	}
+	association := *book.Association
+	association.OwnershipVerifiedAt = at.Unix()
+	association.OwnershipTokenFingerprint = tokenFingerprint
+	book.Association = &association
+	s.Books[itemID] = book
+	s.dirty = true
+}
+
+// OwnershipVerifiedSince reports whether the Hardcover account identified by
+// tokenFingerprint's SHA-256 fingerprint had the item's saved book and edition
+// on its Owned list at or after the cutoff. Empty fingerprints never reuse a
+// confirmation.
+func (s *State) OwnershipVerifiedSince(itemID, hardcoverBookID, hardcoverEditionID, tokenFingerprint string, cutoff time.Time) bool {
+	if tokenFingerprint == "" {
+		return false
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	book, exists := s.Books[itemID]
+	if !exists || book.Association == nil ||
+		book.Association.HardcoverBookID != hardcoverBookID || book.Association.HardcoverEditionID != hardcoverEditionID {
+		return false
+	}
+	return book.Association.OwnershipVerifiedAt != 0 &&
+		book.Association.OwnershipVerifiedAt >= cutoff.Unix() &&
+		book.Association.OwnershipTokenFingerprint == tokenFingerprint
+}
+
+// InvalidateItemCheckpoints removes an item's base and edition-specific
+// incremental checkpoints. If the base entry already carries an association,
+// it is retained without checkpoint data.
+func (s *State) InvalidateItemCheckpoints(itemID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	if book, exists := s.Books[itemID]; exists {
+		if book.Association == nil {
+			delete(s.Books, itemID)
+			changed = true
+		} else {
+			associationOnly := Book{Association: book.Association}
+			if book != associationOnly {
+				s.Books[itemID] = associationOnly
+				changed = true
+			}
+		}
+	}
+
+	for key := range s.Books {
+		if strings.HasPrefix(key, itemID+":") {
+			delete(s.Books, key)
+			changed = true
+		}
+	}
+	if changed {
+		s.dirty = true
+	}
+}
+
+// RemoveAssociation forgets an ABS item's association and all incremental
+// checkpoints for that item. Missing associations are a safe no-op, so an old
+// request cannot erase checkpoints created after a prior forget operation.
+func (s *State) RemoveAssociation(itemID string) (Association, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	book, exists := s.Books[itemID]
+	if !exists || book.Association == nil {
+		return Association{}, false
+	}
+	previous := *book.Association
+	delete(s.Books, itemID)
+	for key := range s.Books {
+		if strings.HasPrefix(key, itemID+":") {
+			delete(s.Books, key)
+		}
+	}
+	s.dirty = true
+	return previous, true
 }
 
 func absoluteStatePath(path string) (string, error) {
@@ -333,6 +704,7 @@ func (s *State) UpdateBook(bookID string, progress float64, status string) bool 
 				Status:             status,
 				UserBookID:         oldBook.UserBookID,
 				HasProgressSeconds: oldBook.HasProgressSeconds || status == "FINISHED",
+				Association:        oldBook.Association,
 			}
 			updated = true
 			if debugLog {
@@ -370,6 +742,7 @@ func (s *State) UpdateBook(bookID string, progress float64, status string) bool 
 					Status:             status,
 					UserBookID:         oldBook.UserBookID,
 					HasProgressSeconds: oldBook.HasProgressSeconds || status == "FINISHED",
+					Association:        oldBook.Association,
 				}
 				updated = true
 			} else if !existing.HasProgressSeconds && status == "FINISHED" {
@@ -449,6 +822,7 @@ func (s *State) UpdateBookWithUserBookID(bookID string, progress float64, status
 		Status:             status,
 		UserBookID:         userBookID,
 		HasProgressSeconds: oldBook.HasProgressSeconds,
+		Association:        oldBook.Association,
 	}
 
 	if exists {

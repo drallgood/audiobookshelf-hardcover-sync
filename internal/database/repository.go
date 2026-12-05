@@ -42,6 +42,13 @@ type ProfileWithTokens struct {
 	SyncConfig          SyncConfigData `json:"sync_config"`
 }
 
+// ProfileHardcoverSettings contains the profile data needed to report
+// Hardcover capability without decrypting the unrelated Audiobookshelf token.
+type ProfileHardcoverSettings struct {
+	HardcoverToken string
+	SyncConfig     SyncConfigData
+}
+
 const maxSyncRunReports = 10
 
 // ErrStaleSyncRunReport indicates that a terminal report belongs to a run
@@ -357,6 +364,87 @@ func (r *Repository) ListTerminalSyncRunReports(profileID string, limit int) ([]
 	return reports, nil
 }
 
+// SaveEditionAction stores a JSON action payload encrypted at rest. The
+// profile/run/item tuple is the journal identity; callers hold the profile
+// operation gate while updating it.
+func (r *Repository) SaveEditionAction(profileID, runID, absItemID string, payload []byte) error {
+	if profileID == "" || runID == "" || absItemID == "" {
+		return errors.New("profile ID, run ID, and ABS item ID are required for an edition action")
+	}
+	if !json.Valid(payload) {
+		return errors.New("edition action payload must be valid JSON")
+	}
+	if r.encryptor == nil {
+		return errors.New("edition action encryption is unavailable")
+	}
+	encrypted, err := r.encryptor.Encrypt(string(payload))
+	if err != nil {
+		return fmt.Errorf("failed to encrypt edition action: %w", err)
+	}
+	journal := EditionActionJournal{
+		ProfileID: profileID, RunID: runID, ABSItemID: absItemID,
+		PayloadEncrypted: encrypted, UpdatedAt: time.Now().UTC(),
+	}
+	if err := r.db.GetDB().Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "profile_id"}, {Name: "run_id"}, {Name: "abs_item_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"payload_encrypted", "updated_at"}),
+	}).Create(&journal).Error; err != nil {
+		return fmt.Errorf("failed to persist edition action: %w", err)
+	}
+	return nil
+}
+
+// GetEditionAction retrieves and decrypts one exact action journal entry.
+func (r *Repository) GetEditionAction(profileID, runID, absItemID string) ([]byte, bool, error) {
+	var journal EditionActionJournal
+	err := r.db.GetDB().Where("profile_id = ? AND run_id = ? AND abs_item_id = ?", profileID, runID, absItemID).First(&journal).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to retrieve edition action: %w", err)
+	}
+	if r.encryptor == nil {
+		return nil, false, errors.New("edition action decryption is unavailable")
+	}
+	plaintext, err := r.encryptor.Decrypt(journal.PayloadEncrypted)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to decrypt edition action: %w", err)
+	}
+	return []byte(plaintext), true, nil
+}
+
+// ListEditionActionsForRun retrieves all decrypted item actions for one
+// profile/run pair. It never crosses either scope boundary.
+func (r *Repository) ListEditionActionsForRun(profileID, runID string) (map[string][]byte, error) {
+	var journals []EditionActionJournal
+	if err := r.db.GetDB().Where("profile_id = ? AND run_id = ?", profileID, runID).Find(&journals).Error; err != nil {
+		return nil, fmt.Errorf("failed to list edition actions: %w", err)
+	}
+	actions := make(map[string][]byte, len(journals))
+	for _, journal := range journals {
+		if r.encryptor == nil {
+			return nil, errors.New("edition action decryption is unavailable")
+		}
+		plaintext, err := r.encryptor.Decrypt(journal.PayloadEncrypted)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decrypt edition action for item %s: %w", journal.ABSItemID, err)
+		}
+		actions[journal.ABSItemID] = []byte(plaintext)
+	}
+	return actions, nil
+}
+
+// DeleteEditionActionsForProfileItem clears every run-scoped action for an
+// item after its local association is confirmed or explicitly forgotten.
+func (r *Repository) DeleteEditionActionsForProfileItem(profileID, absItemID string) error {
+	if err := r.db.GetDB().Where("profile_id = ? AND abs_item_id = ?", profileID, absItemID).
+		Delete(&EditionActionJournal{}).Error; err != nil {
+		return fmt.Errorf("failed to clear edition actions for item %s: %w", absItemID, err)
+	}
+	return nil
+}
+
 func loadOrCreateSyncStateForUpdate(tx *gorm.DB, profileID string) (*ProfileSyncState, error) {
 	var state ProfileSyncState
 	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("profile_id = ?", profileID).First(&state).Error
@@ -393,6 +481,10 @@ func (r *Repository) retainNewestSyncRunReports(tx *gorm.DB, profileID string) e
 		SyncRunPhaseCompleted, SyncRunPhaseCanceled, SyncRunPhaseFailed,
 	}, keepRunIDs).Delete(&SyncRunReport{}).Error; err != nil {
 		return fmt.Errorf("failed to retain newest sync run reports: %w", err)
+	}
+	if err := tx.Where("profile_id = ? AND run_id NOT IN ?", profileID, keepRunIDs).
+		Delete(&EditionActionJournal{}).Error; err != nil {
+		return fmt.Errorf("failed to remove edition actions for evicted sync runs: %w", err)
 	}
 	return nil
 }
@@ -573,7 +665,63 @@ func (r *Repository) GetProfile(profileID string) (*ProfileWithTokens, error) {
 		return nil, fmt.Errorf("failed to decrypt Audiobookshelf token: %w", err)
 	}
 
-	hardcoverToken, err := r.encryptor.Decrypt(profile.Config.HardcoverTokenEncrypted)
+	hardcoverToken, err := r.decryptHardcoverToken(profileID, profile.Config.HardcoverTokenEncrypted)
+	if err != nil {
+		return nil, err
+	}
+
+	syncConfig, err := r.parseSyncConfig(profileID, profile.Config.SyncConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ProfileWithTokens{
+		Profile:             profile,
+		AudiobookshelfURL:   profile.Config.AudiobookshelfURL,
+		AudiobookshelfToken: audiobookshelfToken,
+		HardcoverToken:      hardcoverToken,
+		SyncConfig:          syncConfig,
+	}, nil
+}
+
+// GetProfileHardcoverSettings retrieves the current Hardcover token and sync
+// configuration for an active profile without decrypting its Audiobookshelf
+// token. A missing or inactive profile returns nil, nil.
+func (r *Repository) GetProfileHardcoverSettings(profileID string) (*ProfileHardcoverSettings, error) {
+	var profile SyncProfile
+	if err := r.db.GetDB().
+		Preload("Config", func(db *gorm.DB) *gorm.DB {
+			return db.Select("profile_id", "hardcover_token_encrypted", "sync_config")
+		}).
+		First(&profile, "id = ? AND active = ?", profileID, true).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get sync profile: %w", err)
+	}
+
+	if profile.Config == nil {
+		return nil, fmt.Errorf("sync profile config not found")
+	}
+
+	hardcoverToken, err := r.decryptHardcoverToken(profileID, profile.Config.HardcoverTokenEncrypted)
+	if err != nil {
+		return nil, err
+	}
+
+	syncConfig, err := r.parseSyncConfig(profileID, profile.Config.SyncConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ProfileHardcoverSettings{
+		HardcoverToken: hardcoverToken,
+		SyncConfig:     syncConfig,
+	}, nil
+}
+
+func (r *Repository) decryptHardcoverToken(profileID, encryptedToken string) (string, error) {
+	token, err := r.encryptor.Decrypt(encryptedToken)
 	if err != nil {
 		fields := map[string]interface{}{
 			"profile_id": profileID,
@@ -584,28 +732,33 @@ func (r *Repository) GetProfile(profileID string) (*ProfileWithTokens, error) {
 		}
 
 		r.logger.Error("Failed to decrypt Hardcover token", fields)
-		return nil, fmt.Errorf("failed to decrypt Hardcover token: %w", err)
+		return "", fmt.Errorf("failed to decrypt Hardcover token: %w", err)
 	}
+	return token, nil
+}
 
-	// Parse sync config
+func (r *Repository) parseSyncConfig(profileID, serialized string) (SyncConfigData, error) {
 	var syncConfig SyncConfigData
-	if profile.Config.SyncConfig != "" {
-		if err := json.Unmarshal([]byte(profile.Config.SyncConfig), &syncConfig); err != nil {
-			r.logger.Error("Failed to parse sync config", map[string]interface{}{
-				"profile_id": profileID,
-				"error":      err.Error(),
-			})
-			return nil, fmt.Errorf("failed to parse sync config: %w", err)
-		}
+	if serialized == "" {
+		return syncConfig, nil
 	}
+	if err := json.Unmarshal([]byte(serialized), &syncConfig); err != nil {
+		r.logger.Error("Failed to parse sync config", map[string]interface{}{
+			"profile_id": profileID,
+			"error":      err.Error(),
+		})
+		return SyncConfigData{}, fmt.Errorf("failed to parse sync config: %w", err)
+	}
+	return syncConfig, nil
+}
 
-	return &ProfileWithTokens{
-		Profile:             profile,
-		AudiobookshelfURL:   profile.Config.AudiobookshelfURL,
-		AudiobookshelfToken: audiobookshelfToken,
-		HardcoverToken:      hardcoverToken,
-		SyncConfig:          syncConfig,
-	}, nil
+// GetProfileSyncConfig reads sync settings without loading or decrypting tokens.
+func (r *Repository) GetProfileSyncConfig(profileID string) (SyncConfigData, error) {
+	var config SyncProfileConfig
+	if err := r.db.GetDB().Select("sync_config").Where("profile_id = ?", profileID).First(&config).Error; err != nil {
+		return SyncConfigData{}, fmt.Errorf("get profile sync settings: %w", err)
+	}
+	return r.parseSyncConfig(profileID, config.SyncConfig)
 }
 
 // GetProfileMetadata retrieves an active profile without loading its config or
@@ -700,7 +853,7 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 	finalSyncConfig := existingSyncConfig
 	if !syncConfig.IsEmpty() {
 		// Merge the new config with existing, preserving unset values
-		if syncConfig.Incremental || existingSyncConfig.Incremental {
+		if syncConfig.incrementalSet || syncConfig.Incremental {
 			finalSyncConfig.Incremental = syncConfig.Incremental
 		}
 		if syncConfig.StateFile != "" {
@@ -715,19 +868,19 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 		if syncConfig.MinimumProgress != 0 {
 			finalSyncConfig.MinimumProgress = syncConfig.MinimumProgress
 		}
-		if syncConfig.SyncWantToRead || existingSyncConfig.SyncWantToRead {
+		if syncConfig.syncWantToReadSet || syncConfig.SyncWantToRead {
 			finalSyncConfig.SyncWantToRead = syncConfig.SyncWantToRead
 		}
-		// For ProcessUnreadBooks, we need to explicitly check if it was provided
-		// since false is a valid value that should be preserved
-		finalSyncConfig.ProcessUnreadBooks = syncConfig.ProcessUnreadBooks
-		if syncConfig.SyncOwned || existingSyncConfig.SyncOwned {
+		if syncConfig.processUnreadSet || syncConfig.ProcessUnreadBooks {
+			finalSyncConfig.ProcessUnreadBooks = syncConfig.ProcessUnreadBooks
+		}
+		if syncConfig.syncOwnedSet || syncConfig.SyncOwned {
 			finalSyncConfig.SyncOwned = syncConfig.SyncOwned
 		}
-		if syncConfig.IncludeEbooks || existingSyncConfig.IncludeEbooks {
+		if syncConfig.includeEbooksSet || syncConfig.IncludeEbooks {
 			finalSyncConfig.IncludeEbooks = syncConfig.IncludeEbooks
 		}
-		if syncConfig.DryRun || existingSyncConfig.DryRun {
+		if syncConfig.dryRunSet || syncConfig.DryRun {
 			finalSyncConfig.DryRun = syncConfig.DryRun
 		}
 		if syncConfig.TestBookFilter != "" {
@@ -735,6 +888,12 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 		}
 		if syncConfig.TestBookLimit != 0 {
 			finalSyncConfig.TestBookLimit = syncConfig.TestBookLimit
+		}
+		if syncConfig.audnexusRegionSet || syncConfig.AudnexusRegion != "" {
+			finalSyncConfig.AudnexusRegion = syncConfig.AudnexusRegion
+		}
+		if syncConfig.OwnershipRecheckDays != nil {
+			finalSyncConfig.OwnershipRecheckDays = syncConfig.OwnershipRecheckDays
 		}
 		if len(syncConfig.Libraries.Include) > 0 {
 			finalSyncConfig.Libraries.Include = syncConfig.Libraries.Include
@@ -778,12 +937,21 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 
 // DeleteProfile soft deletes a sync profile by setting active to false
 func (r *Repository) DeleteProfile(profileID string) error {
-	result := r.db.GetDB().Model(&SyncProfile{}).Where("id = ?", profileID).Update("active", false)
-	if result.Error != nil {
-		return fmt.Errorf("failed to delete sync profile: %w", result.Error)
-	}
-	if result.RowsAffected == 0 {
-		return fmt.Errorf("sync profile not found: %s", profileID)
+	err := r.db.GetDB().Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&SyncProfile{}).Where("id = ?", profileID).Update("active", false)
+		if result.Error != nil {
+			return fmt.Errorf("failed to delete sync profile: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			return fmt.Errorf("sync profile not found: %s", profileID)
+		}
+		if err := tx.Where("profile_id = ?", profileID).Delete(&EditionActionJournal{}).Error; err != nil {
+			return fmt.Errorf("failed to clear edition actions for deleted profile: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	r.logger.Info("Deleted sync profile", map[string]interface{}{

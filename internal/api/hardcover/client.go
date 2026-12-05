@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,23 +16,132 @@ import (
 	"github.com/hasura/go-graphql-client"
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/cache"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/isbn"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/util"
 )
 
-// Context key for passing desired reading format (e.g., "audiobook", "ebook")
+// Context key type for values this package passes on the context.
 type ctxKey string
 
-const ctxKeyReadingFormat ctxKey = "hardcover_reading_format"
-
 const ctxKeyAudnexRegion ctxKey = "hardcover_audnex_region"
+const ctxKeyMinimumMutationBudget ctxKey = "hardcover_minimum_mutation_budget"
+
+// ErrMutationInsufficientBudget indicates an opted-in mutation was stopped
+// before any HTTP attempt because too little request time remained or admission
+// was canceled while waiting.
+var ErrMutationInsufficientBudget = errors.New("insufficient time remaining before Hardcover mutation")
+
+// ErrMutationDailyQuotaLow marks an insufficient-budget mutation stopped while
+// a non-exhausted daily quota was actively imposing its pacing delay.
+var ErrMutationDailyQuotaLow = errors.New("Hardcover daily API quota is running low")
+
+// ErrMutationDailyQuotaExhausted marks an insufficient-budget mutation stopped
+// while Hardcover's exhausted daily quota was holding request admission.
+var ErrMutationDailyQuotaExhausted = errors.New("Hardcover daily API quota is exhausted")
+
+// ErrMutationOutcomeAmbiguous indicates an opted-in mutation could not proceed
+// after an earlier HTTP attempt may already have reached Hardcover.
+var ErrMutationOutcomeAmbiguous = errors.New("Hardcover mutation outcome is ambiguous")
+
+// ErrMutationScopeDenied indicates Hardcover rejected a known catalogue write
+// before executing the mutation.
+var ErrMutationScopeDenied = errors.New("Hardcover catalogue mutation scope is denied")
+
+var errInsertEditionMissingRequiredArgument = errors.New("insert_edition validation requires the book_id argument")
+var errUpsertBookMissingRequiredArgument = errors.New("upsert_book validation requires the book argument")
+
+// WithMinimumMutationBudget asks mutation requests made with ctx to require at
+// least reserve time after rate-limit admission and immediately before sending.
+// Contexts without this opt-in retain the client's established behavior.
+func WithMinimumMutationBudget(ctx context.Context, reserve time.Duration) context.Context {
+	if reserve <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyMinimumMutationBudget, reserve)
+}
+
+func minimumMutationBudgetFromContext(ctx context.Context) (time.Duration, bool) {
+	reserve, ok := ctx.Value(ctxKeyMinimumMutationBudget).(time.Duration)
+	return reserve, ok && reserve > 0
+}
+
+func mutationBudgetRemaining(ctx context.Context, reserve time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) >= reserve
+}
+
+func ambiguousMutationError(err error) error {
+	if err == nil {
+		return ErrMutationOutcomeAmbiguous
+	}
+	return fmt.Errorf("%w: %w", ErrMutationOutcomeAmbiguous, err)
+}
+
+type graphQLError struct {
+	Message    string `json:"message"`
+	Extensions struct {
+		Code string          `json:"code"`
+		Path json.RawMessage `json:"path"`
+	} `json:"extensions"`
+}
+
+// knownMissingRequiredMutationArgument recognizes only the exact validation
+// request and response used by a capability probe. A changed message, path,
+// query, result shape, status, or error code stays ambiguous.
+func knownMissingRequiredMutationArgument(op graphqlOperation, query string, statusCode int, data json.RawMessage, gqlErrors []graphQLError, expectedQuery, expectedMessage, expectedPath string) bool {
+	if op != mutationOperation || query != expectedQuery || statusCode != http.StatusOK ||
+		(len(data) > 0 && strings.TrimSpace(string(data)) != "null") || len(gqlErrors) != 1 {
+		return false
+	}
+	var path string
+	if json.Unmarshal(gqlErrors[0].Extensions.Path, &path) != nil || path != expectedPath {
+		return false
+	}
+	return gqlErrors[0].Extensions.Code == "validation-failed" &&
+		gqlErrors[0].Message == expectedMessage
+}
+
+func knownInsertEditionMissingRequiredArgument(op graphqlOperation, query string, statusCode int, data json.RawMessage, gqlErrors []graphQLError) bool {
+	return knownMissingRequiredMutationArgument(op, query, statusCode, data, gqlErrors,
+		insertEditionCapabilityProbeMutation,
+		insertEditionCapabilityProbeMissingArgument,
+		insertEditionCapabilityProbeMissingArgumentPath)
+}
+
+func knownUpsertBookMissingRequiredArgument(op graphqlOperation, query string, statusCode int, data json.RawMessage, gqlErrors []graphQLError) bool {
+	return knownMissingRequiredMutationArgument(op, query, statusCode, data, gqlErrors,
+		upsertBookCapabilityProbeMutation,
+		upsertBookCapabilityProbeMissingArgument,
+		upsertBookCapabilityProbeMissingArgumentPath)
+}
+
+// The observed catalogue-scope denial is an HTTP 403 rather than a GraphQL
+// error. Recognize only this pre-execution response for the two create writes.
+func knownMutationScopeHTTPDenial(op graphqlOperation, query string, statusCode int, body []byte) bool {
+	if op != mutationOperation || statusCode != http.StatusForbidden ||
+		(!strings.Contains(query, "insert_edition") && !strings.Contains(query, "upsert_book")) {
+		return false
+	}
+
+	var denial map[string]string
+	if json.Unmarshal(body, &denial) != nil || len(denial) != 3 {
+		return false
+	}
+	return denial["error"] == "insufficient_scope" &&
+		denial["scope"] == "write:catalog:append" &&
+		denial["error_description"] == "Missing scopes: write:catalog:append"
+}
 
 // WithReadingFormat returns a context that carries the desired reading format string.
 // Accepted values typically include "audiobook" and "ebook". Case-insensitive.
 // When absent, client defaults to audiobook-only behavior for compatibility.
 func WithReadingFormat(ctx context.Context, format string) context.Context {
-	return context.WithValue(ctx, ctxKeyReadingFormat, strings.ToLower(strings.TrimSpace(format)))
+	return models.WithReadingFormat(ctx, format)
 }
 
 // WithAudnexRegion returns a context that carries the configured Audnexus region.
@@ -41,47 +149,18 @@ func WithAudnexRegion(ctx context.Context, region string) context.Context {
 	return context.WithValue(ctx, ctxKeyAudnexRegion, region)
 }
 
-// getAudnexRegionFromCtx extracts the Audnex region from context. Defaults to "us".
 func getAudnexRegionFromCtx(ctx context.Context) string {
-	v := ctx.Value(ctxKeyAudnexRegion)
-	if s, ok := v.(string); ok && s != "" {
-		return s
+	if region, ok := ctx.Value(ctxKeyAudnexRegion).(string); ok && region != "" {
+		return region
 	}
 	return "us"
 }
 
-// getReadingFormatFromCtx extracts a normalized reading format string from context, if present.
-func getReadingFormatFromCtx(ctx context.Context) (string, bool) {
-	v := ctx.Value(ctxKeyReadingFormat)
-	if s, ok := v.(string); ok && s != "" {
-		return strings.ToLower(strings.TrimSpace(s)), true
-	}
-	return "", false
-}
-
-// Hardcover reading_format ids for the formats Audiobookshelf items can have.
-const (
-	readingFormatIDAudiobook = 2
-	readingFormatIDEbook     = 4
-)
-
 // readingFormatIDFromCtx maps the reading format carried by ctx to Hardcover's
 // reading_format id, defaulting to audiobook when none (or an unknown one) is set.
 func readingFormatIDFromCtx(ctx context.Context) int {
-	if formatStr, ok := getReadingFormatFromCtx(ctx); ok && formatStr == "ebook" {
-		return readingFormatIDEbook
-	}
-	return readingFormatIDAudiobook
-}
-
-// getMapKeys returns a sorted list of keys from a map
-func getMapKeys(m map[string]interface{}) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
+	format, _ := models.ReadingFormatFromContext(ctx)
+	return models.ReadingFormatID(format)
 }
 
 // graphqlOperation is a helper type for GraphQL operations
@@ -111,10 +190,28 @@ type UpdateUserBookInput struct {
 
 // Common errors
 var (
-	ErrBookNotFound     = errors.New("book not found")
-	ErrUserBookNotFound = errors.New("user book not found")
-	ErrInvalidInput     = errors.New("invalid input")
+	ErrBookNotFound       = errors.New("book not found")
+	ErrUserBookNotFound   = errors.New("user book not found")
+	ErrInvalidInput       = errors.New("invalid input")
+	ErrASINLookupConflict = errors.New("ASIN lookup matched conflicting editions")
 )
+
+// ASINMatchKind identifies the Hardcover field that matched an ASIN lookup.
+type ASINMatchKind string
+
+const (
+	// ASINMatchEditionASIN means the edition's asin field exactly matched.
+	ASINMatchEditionASIN ASINMatchKind = "edition_asin"
+	// ASINMatchAudibleMapping means an exact, region-suffixed Audible mapping matched.
+	ASINMatchAudibleMapping ASINMatchKind = "audible_mapping"
+)
+
+// ASINLookupResult preserves both the matched book and the identifier source.
+type ASINLookupResult struct {
+	Book               *models.HardcoverBook
+	MatchKind          ASINMatchKind
+	RegionalExternalID string
+}
 
 const (
 	// DefaultBaseURL is the default base URL for the Hardcover API
@@ -150,6 +247,9 @@ type ClientConfig struct {
 	RateLimit time.Duration
 	// MaxConcurrent specifies the maximum number of concurrent requests (default: from config or 3)
 	MaxConcurrent int
+	// RateLimiter optionally supplies a limiter shared with other profile clients.
+	// When nil, the client creates one from RateLimit and MaxConcurrent.
+	RateLimiter *util.RateLimiter
 }
 
 // headerAddingTransport is an http.RoundTripper that adds the required headers
@@ -299,8 +399,11 @@ func NewClientWithConfig(cfg *ClientConfig, token string, log *logger.Logger) *C
 		Timeout: cfg.Timeout,
 	}
 
-	// Create rate limiter with max concurrent requests from config
-	rateLimiter := util.NewRateLimiter(cfg.RateLimit, cfg.MaxConcurrent, log)
+	// Reuse the profile's limiter when supplied, otherwise create one from config.
+	rateLimiter := cfg.RateLimiter
+	if rateLimiter == nil {
+		rateLimiter = util.NewRateLimiter(cfg.RateLimit, cfg.MaxConcurrent, log)
+	}
 
 	// Create logger if not provided
 	if log == nil {
@@ -478,14 +581,26 @@ func (c *Client) GraphQLMutation(ctx context.Context, mutation string, variables
 
 // executeGraphQLOperation is a helper function that handles the common logic for executing GraphQL operations
 func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperation, query string, variables map[string]interface{}, result interface{}) error {
+	minimumMutationBudget, hasMinimumMutationBudget := minimumMutationBudgetFromContext(ctx)
+	budgetedMutation := op == mutationOperation && hasMinimumMutationBudget
+
 	// Preserve the configured client (including timeout, redirects, cookies, and
 	// custom transport) while adding request/response logging around its
-	// transport. A few tests and callers construct Client values directly, so
-	// retain a safe default when no HTTP client or transport is configured.
+	// transport. Budgeted mutations disable redirects below to prevent a POST
+	// replay. A few tests and callers construct Client values directly, so retain
+	// a safe default when no HTTP client or transport is configured.
 	httpClient := &http.Client{}
 	if c.httpClient != nil {
 		clientCopy := *c.httpClient
 		httpClient = &clientCopy
+	}
+	if budgetedMutation {
+		// A 307 or 308 redirect can replay the mutation body within one Do call.
+		// Return redirects to the caller so a budgeted mutation makes one HTTP
+		// attempt even when the configured client normally follows redirects.
+		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 	}
 	transport := httpClient.Transport
 	if transport == nil {
@@ -536,8 +651,19 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 		reqModifier(req)
 
 		// Apply pacing and acquire a permit for the active HTTP request.
-		release, err := c.rateLimiter.Acquire(ctx)
+		release, dailyQuotaWait, err := c.rateLimiter.AcquireWithDailyQuotaPacing(ctx)
 		if err != nil {
+			if budgetedMutation && ctx.Err() != nil {
+				if errors.Is(err, util.ErrAdmissionWaitCanceled) {
+					if c.rateLimiter.DailyQuotaPaused() {
+						return fmt.Errorf("%w: daily request quota held admission before the mutation could be sent: %w: %w", ErrMutationInsufficientBudget, ErrMutationDailyQuotaExhausted, err)
+					}
+					if dailyQuotaWait {
+						return fmt.Errorf("%w: daily request quota pacing ended before the mutation could be sent: %w: %w", ErrMutationInsufficientBudget, ErrMutationDailyQuotaLow, err)
+					}
+				}
+				return fmt.Errorf("%w: rate-limit admission ended before the mutation could be sent: %w", ErrMutationInsufficientBudget, err)
+			}
 			return fmt.Errorf("rate limiter error: %w", err)
 		}
 		// Release the permit exactly once. The explicit calls below free it as
@@ -558,6 +684,19 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 		c.logger.Debug("GraphQL request body", map[string]interface{}{
 			"body": string(jsonBody),
 		})
+		if budgetedMutation && !mutationBudgetRemaining(ctx, minimumMutationBudget) {
+			releasePermit()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				if dailyQuotaWait {
+					return fmt.Errorf("%w: daily request quota pacing consumed the mutation reserve: %w: %w", ErrMutationInsufficientBudget, ErrMutationDailyQuotaLow, ctxErr)
+				}
+				return fmt.Errorf("%w: required %s to remain before sending: %w", ErrMutationInsufficientBudget, minimumMutationBudget, ctxErr)
+			}
+			if dailyQuotaWait {
+				return fmt.Errorf("%w: daily request quota pacing consumed the mutation reserve: %w", ErrMutationInsufficientBudget, ErrMutationDailyQuotaLow)
+			}
+			return fmt.Errorf("%w: required %s to remain before sending", ErrMutationInsufficientBudget, minimumMutationBudget)
+		}
 
 		// Execute the request
 		resp, err := httpClient.Do(req)
@@ -568,6 +707,9 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 				"error":   lastErr.Error(),
 				"attempt": attempt + 1,
 			})
+			if budgetedMutation {
+				return ambiguousMutationError(lastErr)
+			}
 			continue
 		}
 
@@ -581,6 +723,9 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 				"error":   lastErr.Error(),
 				"attempt": attempt + 1,
 			})
+			if budgetedMutation {
+				return ambiguousMutationError(lastErr)
+			}
 			continue
 		}
 
@@ -596,6 +741,9 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 		// can self-throttle proactively before hitting HTTP 429.
 		c.rateLimiter.WithRateLimitHeaders(resp)
 		releasePermit()
+		if budgetedMutation && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return ambiguousMutationError(fmt.Errorf("mutation returned HTTP redirect status %d", resp.StatusCode))
+		}
 
 		// Check for HTTP errors
 		if resp.StatusCode >= 400 {
@@ -607,6 +755,12 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 				"error":   lastErr.Error(),
 				"attempt": attempt + 1,
 			})
+			if budgetedMutation {
+				if knownMutationScopeHTTPDenial(op, query, resp.StatusCode, body) {
+					return fmt.Errorf("%w: %w", ErrMutationScopeDenied, lastErr)
+				}
+				return ambiguousMutationError(lastErr)
+			}
 			if !isRetryableHTTPStatus(resp.StatusCode) {
 				return fmt.Errorf("non-retryable HTTP error: %w", lastErr)
 			}
@@ -617,9 +771,7 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 		// First, try to parse as a standard GraphQL response with data/errors fields
 		var gqlResp struct {
 			Data   json.RawMessage `json:"data"`
-			Errors []struct {
-				Message string `json:"message"`
-			} `json:"errors,omitempty"`
+			Errors []graphQLError  `json:"errors,omitempty"`
 		}
 
 		directUnmarshal := false
@@ -649,11 +801,22 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 		// Check for GraphQL errors
 		if !directUnmarshal && len(gqlResp.Errors) > 0 {
 			lastErr = fmt.Errorf("GraphQL error: %v", gqlResp.Errors[0].Message)
+			if budgetedMutation {
+				if knownInsertEditionMissingRequiredArgument(op, query, resp.StatusCode, gqlResp.Data, gqlResp.Errors) {
+					return fmt.Errorf("%w: %w", errInsertEditionMissingRequiredArgument, lastErr)
+				}
+				if knownUpsertBookMissingRequiredArgument(op, query, resp.StatusCode, gqlResp.Data, gqlResp.Errors) {
+					return fmt.Errorf("%w: %w", errUpsertBookMissingRequiredArgument, lastErr)
+				}
+			}
 			c.logger.Error("GraphQL operation failed", map[string]interface{}{
 				"error":   lastErr.Error(),
 				"attempt": attempt + 1,
 				"errors":  gqlResp.Errors,
 			})
+			if budgetedMutation {
+				return ambiguousMutationError(lastErr)
+			}
 			continue
 		}
 
@@ -671,6 +834,9 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 					"attempt": attempt + 1,
 					"body":    string(body),
 				})
+				if budgetedMutation {
+					return ambiguousMutationError(lastErr)
+				}
 				continue
 			}
 			return nil
@@ -683,6 +849,9 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 				"error":   lastErr.Error(),
 				"attempt": attempt + 1,
 			})
+			if budgetedMutation {
+				return ambiguousMutationError(lastErr)
+			}
 			continue
 		}
 
@@ -694,6 +863,9 @@ func (c *Client) executeGraphQLOperation(ctx context.Context, op graphqlOperatio
 				"attempt": attempt + 1,
 				"data":    string(gqlResp.Data),
 			})
+			if budgetedMutation {
+				return ambiguousMutationError(lastErr)
+			}
 			continue
 		}
 
@@ -873,7 +1045,9 @@ func (c *Client) SearchBooks(ctx context.Context, title, author string) ([]model
 			ID:            r.ID,
 			Title:         r.Title,
 			Slug:          r.Slug,
+			ReleaseDate:   r.ReleaseDate,
 			CoverImageURL: r.Image, // Populate cover from search response (document.image.url)
+			Authors:       r.Authors,
 		}
 		if r.Slug != "" {
 			log.Debug("Mapped slug from search result to book", map[string]interface{}{"book_id": r.ID, "slug": r.Slug})
@@ -1147,30 +1321,18 @@ func (c *Client) GetBookByID(ctx context.Context, bookID string) (*models.Hardco
 // GetUserBook gets user book information by ID
 // Implements the HardcoverClientInterface
 func (c *Client) GetUserBook(ctx context.Context, userBookID string) (*models.HardcoverBook, error) {
-	// Create logger with context
-	log := c.logger.With(map[string]interface{}{
-		"user_book_id": userBookID,
-		"method":       "GetUserBook",
-	})
+	book, _, err := c.getUserBook(ctx, userBookID, false)
+	return book, err
+}
 
-	// Convert userBookID to int for GraphQL variable
-	userBookIDInt, err := strconv.Atoi(userBookID)
-	if err != nil {
-		log.Error("Invalid user book ID", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return nil, fmt.Errorf("invalid user book ID: %s", userBookID)
-	}
+// GetUserBookWithReads retrieves a user book and all of its reads, newest first,
+// in one request. The reads are identical to GetUserBookReads without a status
+// filter, so callers that need both avoid a second request.
+func (c *Client) GetUserBookWithReads(ctx context.Context, userBookID string) (*models.HardcoverBook, []UserBookRead, error) {
+	return c.getUserBook(ctx, userBookID, true)
+}
 
-	// Define the GraphQL query
-	// This handles both possible API structures - direct query by PK or filtered query
-	// For tests, we'll support the user_books_by_pk structure
-	const query = `
-	query GetUserBook($id: Int!) {
-		user_books(
-			where: {id: {_eq: $id}},
-			limit: 1
-		) {
+const userBookFields = `
 			id
 			book_id
 			status_id
@@ -1188,9 +1350,55 @@ func (c *Client) GetUserBook(ctx context.Context, userBookID string) (*models.Ha
 					external_id
 					platform { name }
 				}
+			}`
+
+const getUserBookQuery = `
+	query GetUserBook($id: Int!) {
+		user_books(
+			where: {id: {_eq: $id}},
+			limit: 1
+		) {` + userBookFields + `
+		}
+	}`
+
+const getUserBookWithReadsQuery = `
+	query GetUserBookWithReads($id: Int!) {
+		user_books(
+			where: {id: {_eq: $id}},
+			limit: 1
+		) {` + userBookFields + `
+			user_book_reads(order_by: { id: desc }) {
+				id
+				user_book_id
+				progress
+				progress_seconds
+				started_at
+				finished_at
+				edition_id
 			}
 		}
 	}`
+
+func (c *Client) getUserBook(ctx context.Context, userBookID string, withReads bool) (*models.HardcoverBook, []UserBookRead, error) {
+	// Create logger with context
+	log := c.logger.With(map[string]interface{}{
+		"user_book_id": userBookID,
+		"method":       "GetUserBook",
+	})
+
+	// Convert userBookID to int for GraphQL variable
+	userBookIDInt, err := strconv.Atoi(userBookID)
+	if err != nil {
+		log.Error("Invalid user book ID", map[string]interface{}{
+			"error": err.Error(),
+		})
+		return nil, nil, fmt.Errorf("invalid user book ID: %s", userBookID)
+	}
+
+	query := getUserBookQuery
+	if withReads {
+		query = getUserBookWithReadsQuery
+	}
 
 	// Prepare variables
 	variables := map[string]interface{}{
@@ -1220,6 +1428,7 @@ func (c *Client) GetUserBook(ctx context.Context, userBookID string) (*models.Ha
 					} `json:"platform"`
 				} `json:"book_mappings"`
 			} `json:"edition"`
+			UserBookReads []UserBookRead `json:"user_book_reads"`
 		} `json:"user_books"`
 	}
 
@@ -1229,13 +1438,13 @@ func (c *Client) GetUserBook(ctx context.Context, userBookID string) (*models.Ha
 		log.Error("Failed to execute GraphQL query", map[string]interface{}{
 			"error": err.Error(),
 		})
-		return nil, fmt.Errorf("failed to get user book: %w", err)
+		return nil, nil, fmt.Errorf("failed to get user book: %w", err)
 	}
 
 	// Check if we got results
 	if len(result.UserBooks) == 0 {
 		log.Warn("User book not found", nil)
-		return nil, fmt.Errorf("user book not found with ID: %s", userBookID)
+		return nil, nil, fmt.Errorf("%w with ID: %s", ErrUserBookNotFound, userBookID)
 	}
 
 	// Get the first (and only) user book
@@ -1281,7 +1490,7 @@ func (c *Client) GetUserBook(ctx context.Context, userBookID string) (*models.Ha
 		"edition_id": book.EditionID,
 	})
 
-	return book, nil
+	return book, userBook.UserBookReads, nil
 }
 
 // SaveToFile saves client state to a file (for mismatch package)
@@ -1329,28 +1538,49 @@ func extractBookMappingsASIN(mappings []interface{}) string {
 	return ""
 }
 
-// SearchBookByASIN searches for a book in the Hardcover database by ASIN
+// SearchBookByASIN searches for a book in the Hardcover database by ASIN.
+// It preserves the legacy configured-region lookup used by edition duplicate
+// checks and mismatch export. Audiobook lookups match Audible mappings only;
+// editions.asin is used for ebooks alone. Sync identity resolution uses SearchBookByASINResult.
 func (c *Client) SearchBookByASIN(ctx context.Context, asin string) (*models.HardcoverBook, error) {
 	if asin == "" {
 		return nil, fmt.Errorf("ASIN cannot be empty")
 	}
+	if c.logger == nil {
+		c.logger = logger.Get()
+	}
+	log := c.logger.With(map[string]interface{}{"asin": asin, "method": "SearchBookByASIN"})
 
-	// Create logger with context
-	log := c.logger.With(map[string]interface{}{
-		"asin":   asin,
-		"method": "SearchBookByASIN",
-	})
-
-	// Define the GraphQL query: always format-aware via numeric format_id, default to audiobook (2)
 	formatID := readingFormatIDFromCtx(ctx)
-	query := `
-query BookByASIN($asin: String!, $asin_us: String!, $format_id: Int!) {
+	// Audiobooks require a region-qualified Audible mapping. Ebooks retain
+	// their bare ASIN matches through both editions.asin and legacy mappings.
+	editionASINClauses := make([]string, 0, 3)
+	asinVariableDeclaration := ""
+	variables := map[string]interface{}{
+		"asin_us":   asin + ":" + getAudnexRegionFromCtx(ctx),
+		"format_id": formatID,
+	}
+	if formatID != models.ReadingFormatID("audiobook") {
+		asinVariableDeclaration = "$asin: String!, "
+		variables["asin"] = asin
+		editionASINClauses = append(editionASINClauses,
+			"{asin: {_eq: $asin}, reading_format: {id: {_eq: $format_id}}}",
+			"{book_mappings: {external_id: {_eq: $asin}, platform: {name: {_eq: \"Audible\"}}}, reading_format: {id: {_eq: $format_id}}}",
+		)
+	}
+	editionASINClauses = append(editionASINClauses,
+		"{book_mappings: {external_id: {_eq: $asin_us}, platform: {name: {_eq: \"Audible\"}}}, reading_format: {id: {_eq: $format_id}}}",
+	)
+	bookASINClauses := make([]string, 0, len(editionASINClauses))
+	for _, editionClause := range editionASINClauses {
+		bookASINClauses = append(bookASINClauses, "{editions: "+editionClause+"}")
+	}
+	query := fmt.Sprintf(`
+query BookByASIN(%s$asin_us: String!, $format_id: Int!) {
   books(
-    where: { 
+    where: {
       _or: [
-        { editions: { asin: { _eq: $asin }, reading_format: { id: { _eq: $format_id } } } },
-        { editions: { book_mappings: { external_id: { _eq: $asin }, platform: { name: { _eq: "Audible" } } }, reading_format: { id: { _eq: $format_id } } } },
-        { editions: { book_mappings: { external_id: { _eq: $asin_us }, platform: { name: { _eq: "Audible" } } }, reading_format: { id: { _eq: $format_id } } } }
+        %s
       ]
     },
     limit: 1
@@ -1360,11 +1590,9 @@ query BookByASIN($asin: String!, $asin_us: String!, $format_id: Int!) {
     book_status_id
     canonical_id
     editions(
-      where: { 
+      where: {
         _or: [
-          { asin: { _eq: $asin }, reading_format: { id: { _eq: $format_id } } },
-          { book_mappings: { external_id: { _eq: $asin }, platform: { name: { _eq: "Audible" } } }, reading_format: { id: { _eq: $format_id } } },
-          { book_mappings: { external_id: { _eq: $asin_us }, platform: { name: { _eq: "Audible" } } }, reading_format: { id: { _eq: $format_id } } }
+          %s
         ]
       },
       limit: 1
@@ -1375,218 +1603,94 @@ query BookByASIN($asin: String!, $asin_us: String!, $format_id: Int!) {
       isbn_10
       reading_format_id
       audio_seconds
-      book_mappings {
-        external_id
-        platform { name }
-      }
+      book_mappings { external_id platform { name } }
     }
   }
-}`
-
-	// Define the response structure to match the actual API response
-
-	// Use a flexible raw map to be resilient to schema variations
-	var rawResponse map[string]interface{}
-
-	audnexRegion := getAudnexRegionFromCtx(ctx)
-
-	vars := map[string]interface{}{
-		"asin":      asin,
-		"asin_us":   asin + ":" + audnexRegion,
-		"format_id": formatID,
+}`, asinVariableDeclaration, strings.Join(bookASINClauses, ",\n        "), strings.Join(editionASINClauses, ",\n          "))
+	var response struct {
+		Books json.RawMessage `json:"books"`
 	}
-	err := c.GraphQLQuery(ctx, query, vars, &rawResponse)
-
-	if err != nil {
-		log.Error("Failed to search book by ASIN", map[string]interface{}{
-			"error": err.Error(),
-			"asin":  asin,
-		})
+	if err := c.GraphQLQuery(ctx, query, variables, &response); err != nil {
+		log.Error("Failed to search book by ASIN", map[string]interface{}{"error": err.Error()})
 		return nil, fmt.Errorf("failed to search book by ASIN: %w", err)
 	}
-
-	// Debug log the raw response
-	log.Debug("Raw GraphQL response", map[string]interface{}{
-		"raw_response": fmt.Sprintf("%+v", rawResponse),
-	})
-
-	var books []map[string]interface{}
-
-	// Extract data from response
-	data, ok := rawResponse["data"].(map[string]interface{})
-	if !ok {
-		// If that fails, try to see if rawResponse itself is the data
-		if _, isMap := rawResponse["books"]; isMap {
-			data = rawResponse
-		} else {
-			log.Warn("No 'data' key found in response and response is not a direct data object", map[string]interface{}{})
-		}
+	if len(response.Books) == 0 || string(response.Books) == "null" {
+		return nil, fmt.Errorf("invalid ASIN response: books field is missing")
 	}
-
-	if data != nil {
-		log.Debug("Data keys in response", map[string]interface{}{
-			"data_keys": fmt.Sprintf("%v", getMapKeys(data)),
-		})
-
-		if booksData, ok := data["books"]; ok {
-			switch v := booksData.(type) {
-			case []interface{}:
-				log.Debug("Found books array in response", map[string]interface{}{
-					"books_count": len(v),
-				})
-
-				for i, b := range v {
-					if book, ok := b.(map[string]interface{}); ok {
-						books = append(books, book)
-						log.Debug("Found book in response", map[string]interface{}{
-							"book_index": i,
-							"book_id":    fmt.Sprintf("%v", book["id"]),
-							"title":      fmt.Sprintf("%v", book["title"]),
-						})
-					}
-				}
-			default:
-				log.Warn("Unexpected type for books data", map[string]interface{}{
-					"books_type": fmt.Sprintf("%T", v),
-				})
-			}
-		} else {
-			log.Warn("No 'books' key found in data", map[string]interface{}{})
-		}
+	var books []asinLookupBook
+	if err := json.Unmarshal(response.Books, &books); err != nil {
+		return nil, fmt.Errorf("invalid ASIN response: books field: %w", err)
 	}
-
-	log.Debug("Extracted books from response", map[string]interface{}{
-		"books_count": len(books),
-	})
-
-	// Check if any books were found
 	if len(books) == 0 {
-		log.Debug("No books found with the given ASIN", map[string]interface{}{
-			"asin": asin,
-		})
 		return nil, nil
 	}
 
-	// Process the first book
 	bookData := books[0]
-	log.Debug("Processing first book", map[string]interface{}{
-		"book_data": fmt.Sprintf("%+v", bookData),
-	})
+	bookID := asinScalarID(bookData.ID)
+	if len(bookData.Editions) == 0 {
+		return nil, fmt.Errorf("invalid ASIN response: book %s has no editions", bookID)
+	}
+	editionData := bookData.Editions[0]
+	editionID := asinScalarID(editionData.ID)
+	if bookID == "" {
+		return nil, fmt.Errorf("invalid ASIN response: book is missing an ID")
+	}
+	if bookData.Title == "" {
+		return nil, fmt.Errorf("invalid ASIN response: book is missing a title")
+	}
+	if editionID == "" {
+		return nil, fmt.Errorf("invalid ASIN response: edition is missing an ID")
+	}
 
-	// Create a new HardcoverBook instance
-	hcBook := &models.HardcoverBook{}
-
-	// Set ID if available
-	if id, ok := bookData["id"]; ok {
-		switch v := id.(type) {
-		case json.Number:
-			hcBook.ID = v.String()
-		case float64:
-			hcBook.ID = strconv.FormatFloat(v, 'f', 0, 64)
-		case int64:
-			hcBook.ID = strconv.FormatInt(v, 10)
-		case string:
-			hcBook.ID = v
+	book := &models.HardcoverBook{
+		ID: bookID, Title: bookData.Title, BookStatusID: bookData.BookStatusID,
+		EditionID:     editionID,
+		EditionASIN:   asinOptionalString(editionData.ASIN),
+		EditionISBN13: asinOptionalString(editionData.ISBN13),
+		EditionISBN10: asinOptionalString(editionData.ISBN10),
+	}
+	if canonicalID := asinScalarID(bookData.CanonicalID); canonicalID != "" {
+		if id, err := strconv.Atoi(canonicalID); err == nil {
+			book.CanonicalID = &id
 		}
 	}
-
-	// Set Title if available
-	if title, ok := bookData["title"].(string); ok {
-		hcBook.Title = title
+	if book.EditionASIN == "" {
+		book.EditionASIN = extractASINFromLookupMappings(editionData.BookMappings)
 	}
+	return book, nil
+}
 
-	// Set BookStatusID if available
-	switch statusID := bookData["book_status_id"].(type) {
-	case json.Number:
-		if id, err := statusID.Int64(); err == nil {
-			hcBook.BookStatusID = int(id)
+func extractASINFromLookupMappings(mappings []asinLookupMapping) string {
+	for _, mapping := range mappings {
+		if !strings.EqualFold(mapping.Platform.Name, "audible") && !strings.EqualFold(mapping.Platform.Name, "amazon") {
+			continue
 		}
-	case float64:
-		hcBook.BookStatusID = int(statusID)
-	}
-
-	// Handle editions
-	editions, _ := bookData["editions"].([]interface{})
-	if len(editions) == 0 {
-		log.Warn("No editions found for book", map[string]interface{}{
-			"book_id": hcBook.ID,
-		})
-		return nil, nil
-	}
-
-	// Process the first edition
-	edition, _ := editions[0].(map[string]interface{})
-
-	// Set EditionID if available
-	if editionID, ok := edition["id"]; ok {
-		switch v := editionID.(type) {
-		case json.Number:
-			hcBook.EditionID = v.String()
-		case float64:
-			hcBook.EditionID = strconv.FormatFloat(v, 'f', 0, 64)
-		case int64:
-			hcBook.EditionID = strconv.FormatInt(v, 10)
-		case string:
-			hcBook.EditionID = v
+		if mapping.ExternalID == "" {
+			continue
 		}
-	}
-
-	// Handle optional CanonicalID
-	if canonicalID, ok := bookData["canonical_id"]; ok && canonicalID != nil {
-		switch v := canonicalID.(type) {
-		case string:
-			if id, err := strconv.Atoi(v); err == nil {
-				hcBook.CanonicalID = &id
-			}
-		case json.Number:
-			if id, err := v.Int64(); err == nil {
-				idInt := int(id)
-				hcBook.CanonicalID = &idInt
-			}
+		if index := strings.LastIndex(mapping.ExternalID, ":"); index > 0 {
+			return mapping.ExternalID[:index]
 		}
+		return mapping.ExternalID
 	}
-
-	// Set optional fields if they exist
-	if asin, ok := edition["asin"].(string); ok && asin != "" {
-		hcBook.EditionASIN = asin
-	}
-	if hcBook.EditionASIN == "" {
-		if bm, ok := edition["book_mappings"].([]interface{}); ok {
-			hcBook.EditionASIN = extractBookMappingsASIN(bm)
-		}
-	}
-	if isbn13, ok := edition["isbn_13"].(string); ok && isbn13 != "" {
-		hcBook.EditionISBN13 = isbn13
-	}
-	if isbn10, ok := edition["isbn_10"].(string); ok && isbn10 != "" {
-		hcBook.EditionISBN10 = isbn10
-	}
-
-	log.Debug("Successfully found book by ASIN", map[string]interface{}{
-		"book_id":    hcBook.ID,
-		"title":      bookData["title"].(string),
-		"edition_id": hcBook.EditionID,
-	})
-
-	return hcBook, nil
+	return ""
 }
 
 // searchBookByISBN is a helper function to search for a book by ISBN (13 or 10)
-func (c *Client) searchBookByISBN(ctx context.Context, isbnField, isbn string) (*models.HardcoverBook, error) {
-	if isbn == "" {
+func (c *Client) searchBookByISBN(ctx context.Context, isbnField, rawISBN string) (*models.HardcoverBook, error) {
+	// Normalize the ISBN (strip separators, uppercase a trailing X) with the
+	// shared helper so every caller matches Hardcover's stored form.
+	normalizedISBN := isbn.Normalize(rawISBN)
+	if normalizedISBN == "" {
 		return nil, fmt.Errorf("ISBN cannot be empty")
 	}
 
 	// Create logger with context
 	log := c.logger.With(map[string]interface{}{
-		"isbn":       isbn,
+		"isbn":       rawISBN,
 		"isbn_field": isbnField,
 		"method":     "searchBookByISBN",
 	})
-
-	// Normalize ISBN (remove dashes, spaces, etc.)
-	normalizedISBN := strings.ReplaceAll(isbn, "-", "")
-	normalizedISBN = strings.ReplaceAll(normalizedISBN, " ", "")
 
 	// Define the GraphQL query (always format-aware via numeric format_id, default to audiobook id=2)
 	formatID := readingFormatIDFromCtx(ctx)
@@ -1654,9 +1758,11 @@ func (c *Client) searchBookByISBN(ctx context.Context, isbnField, isbn string) (
 		Editions     []*Edition  `json:"editions"`
 	}
 
-	// The GraphQL response is already unwrapped by the client, so we expect just the books array
-	var result struct {
-		Books []*Book `json:"books"`
+	// The GraphQL response is already unwrapped by the client, so we expect just
+	// the books array. Keep it raw until presence and shape are validated: a
+	// missing or malformed books field is an API failure, not a not-found result.
+	var rawResult struct {
+		Books json.RawMessage `json:"books"`
 	}
 
 	// Execute the GraphQL query
@@ -1664,27 +1770,48 @@ func (c *Client) searchBookByISBN(ctx context.Context, isbnField, isbn string) (
 		"isbn":      normalizedISBN,
 		"format_id": formatID,
 	}
-	err := c.GraphQLQuery(ctx, query, vars, &result)
+	err := c.GraphQLQuery(ctx, query, vars, &rawResult)
+	var books []*Book
+	if err == nil {
+		if len(rawResult.Books) == 0 || string(rawResult.Books) == "null" {
+			err = fmt.Errorf("invalid ISBN response: books field is missing")
+		} else if unmarshalErr := json.Unmarshal(rawResult.Books, &books); unmarshalErr != nil {
+			err = fmt.Errorf("invalid ISBN response: books field: %w", unmarshalErr)
+		}
+	}
 
 	// Debug: Log the result after unmarshaling
-	resultJSON, _ := json.Marshal(result)
+	resultJSON, _ := json.Marshal(rawResult)
 	log.Debug("GraphQL query result", map[string]interface{}{
 		"result":      string(resultJSON),
-		"books_count": len(result.Books),
+		"books_count": len(books),
 	})
 
-	if len(result.Books) > 0 {
-		book := result.Books[0]
+	if len(books) > 0 {
+		book := books[0]
+		if book == nil {
+			err = fmt.Errorf("invalid ISBN response: book is null")
+		}
 		editionsCount := 0
-		if book.Editions != nil {
+		if book != nil && book.Editions != nil {
 			editionsCount = len(book.Editions)
 		}
 		log.Debug("First book in result", map[string]interface{}{
-			"book_id":  book.ID,
-			"title":    book.Title,
+			"book_id": func() string {
+				if book == nil {
+					return ""
+				}
+				return book.ID.String()
+			}(),
+			"title": func() string {
+				if book == nil {
+					return ""
+				}
+				return book.Title
+			}(),
 			"editions": editionsCount,
 		})
-		if editionsCount > 0 {
+		if editionsCount > 0 && book.Editions[0] != nil {
 			edition := book.Editions[0]
 			log.Debug("First edition", map[string]interface{}{
 				"edition_id": edition.ID,
@@ -1699,30 +1826,36 @@ func (c *Client) searchBookByISBN(ctx context.Context, isbnField, isbn string) (
 	if err != nil {
 		log.Error("Failed to search book by ISBN", map[string]interface{}{
 			"error": err.Error(),
-			"isbn":  isbn,
+			"isbn":  rawISBN,
 		})
 		return nil, fmt.Errorf("failed to search book by ISBN: %w", err)
 	}
 
 	// Check if any books were found
-	if len(result.Books) == 0 {
+	if len(books) == 0 {
 		log.Debug("No books found with the given ISBN", map[string]interface{}{
-			"isbn": isbn,
+			"isbn": rawISBN,
 		})
 		return nil, nil
 	}
 
-	bookData := result.Books[0]
+	bookData := books[0]
+	if bookData.ID.String() == "" {
+		return nil, fmt.Errorf("invalid ISBN response: book is missing an ID")
+	}
+	if bookData.Title == "" {
+		return nil, fmt.Errorf("invalid ISBN response: book is missing a title")
+	}
 
 	// Check if we have any editions
 	if len(bookData.Editions) == 0 {
-		log.Warn("No editions found for book", map[string]interface{}{
-			"book_id": bookData.ID.String(),
-		})
-		return nil, nil
+		return nil, fmt.Errorf("invalid ISBN response: book %s has no editions", bookData.ID.String())
 	}
 
 	edition := bookData.Editions[0]
+	if edition == nil || edition.ID.String() == "" {
+		return nil, fmt.Errorf("invalid ISBN response: edition is missing an ID")
+	}
 	hcBook := &models.HardcoverBook{
 		ID:           bookData.ID.String(),
 		Title:        bookData.Title,
@@ -1739,7 +1872,7 @@ func (c *Client) searchBookByISBN(ctx context.Context, isbnField, isbn string) (
 		} else {
 			log.Error("Failed to search book by ISBN", map[string]interface{}{
 				"error": err.Error(),
-				"isbn":  isbn,
+				"isbn":  rawISBN,
 			})
 			log.Warn("Failed to parse canonical_id as integer", map[string]interface{}{
 				"error":        err.Error(),
@@ -1848,12 +1981,14 @@ func (c *Client) searchBooksWithLimit(ctx context.Context, query string, limit i
 		var apiResponse struct {
 			Hits []struct {
 				Document struct {
-					ID    string `json:"id"`
-					Title string `json:"title"`
-					Slug  string `json:"slug"`
-					Image struct {
+					ID          string          `json:"id"`
+					Title       string          `json:"title"`
+					Slug        string          `json:"slug"`
+					ReleaseDate json.RawMessage `json:"release_date"`
+					Image       struct {
 						URL string `json:"url"`
 					} `json:"image"`
+					Contributions json.RawMessage `json:"contributions"`
 				} `json:"document"`
 			} `json:"hits"`
 		}
@@ -1869,12 +2004,14 @@ func (c *Client) searchBooksWithLimit(ctx context.Context, query string, limit i
 		// Process the search results
 		for _, hit := range apiResponse.Hits {
 			res := models.SearchResult{
-				ID:    hit.Document.ID,
-				Title: hit.Document.Title,
-				Type:  "book",
-				Image: hit.Document.Image.URL,
-				Slug:  hit.Document.Slug,
+				ID:          hit.Document.ID,
+				Title:       hit.Document.Title,
+				Type:        "book",
+				Image:       hit.Document.Image.URL,
+				Slug:        hit.Document.Slug,
+				ReleaseDate: searchDocumentReleaseDate(hit.Document.ReleaseDate),
 			}
+			res.Authors = searchDocumentAuthors(hit.Document.Contributions)
 			if res.Slug != "" {
 				log.Debug("Parsed slug from search result", map[string]interface{}{"book_id": res.ID, "slug": res.Slug})
 			}
@@ -1903,6 +2040,55 @@ func (c *Client) searchBooksWithLimit(ctx context.Context, query string, limit i
 	}
 
 	return searchResults, nil
+}
+
+// searchDocumentAuthors extracts authors from a search document's contributions
+// using the same role rule as GetBookByID: only contributions whose role
+// contains "author" count. It returns nil when the document has no usable
+// contributions, so callers fall back to a full book lookup.
+func searchDocumentAuthors(raw json.RawMessage) []models.Author {
+	if len(raw) == 0 {
+		return nil
+	}
+	var contributions []struct {
+		Contribution *string `json:"contribution"`
+		Author       struct {
+			ID   json.RawMessage `json:"id"`
+			Name string          `json:"name"`
+		} `json:"author"`
+	}
+	if err := json.Unmarshal(raw, &contributions); err != nil {
+		return nil
+	}
+	var authors []models.Author
+	for _, contribution := range contributions {
+		if contribution.Contribution == nil || contribution.Author.Name == "" ||
+			!strings.Contains(strings.ToLower(*contribution.Contribution), "author") {
+			continue
+		}
+		var authorID string
+		if len(contribution.Author.ID) > 0 {
+			// Search IDs may be strings, including nonnumeric identifiers, or
+			// JSON numbers. Preserve either form without float conversion.
+			if err := json.Unmarshal(contribution.Author.ID, &authorID); err != nil {
+				var number json.Number
+				if err := json.Unmarshal(contribution.Author.ID, &number); err != nil {
+					return nil
+				}
+				authorID = number.String()
+			}
+		}
+		authors = append(authors, models.Author{ID: authorID, Name: contribution.Author.Name})
+	}
+	return authors
+}
+
+func searchDocumentReleaseDate(raw json.RawMessage) string {
+	var releaseDate string
+	if err := json.Unmarshal(raw, &releaseDate); err != nil {
+		return ""
+	}
+	return releaseDate
 }
 
 // DatesReadInput represents the input for date-related fields when creating or updating a user book read entry
@@ -2412,7 +2598,8 @@ func (c *Client) UpdateUserBookRead(ctx context.Context, input UpdateUserBookRea
 	if datesReadInput.EditionID != nil {
 		updateObjMap["edition_id"] = datesReadInput.EditionID
 	}
-	if datesReadInput.FinishedAt != nil {
+	if _, provided := input.Object["finished_at"]; provided {
+		// Explicit null reopens a read; an omitted field must leave it unchanged.
 		updateObjMap["finished_at"] = datesReadInput.FinishedAt
 	}
 	if datesReadInput.ID != nil {
@@ -2518,12 +2705,12 @@ func (c *Client) GetEditionByISBN13(ctx context.Context, isbn13 string) (*models
 	}
 
 	if book == nil || book.ID == "" {
-		return nil, fmt.Errorf("no book found with ISBN-13: %s", isbn13)
+		return nil, fmt.Errorf("%w: no book found with ISBN-13: %s", models.ErrEditionNotFound, isbn13)
 	}
 
 	// Check if we have an edition ID
 	if book.EditionID == "" {
-		return nil, fmt.Errorf("no edition found for book with ID: %s", book.ID)
+		return nil, fmt.Errorf("%w: no edition found for book with ID: %s", models.ErrEditionNotFound, book.ID)
 	}
 
 	// Create an Edition from the embedded fields in HardcoverBook
@@ -2537,6 +2724,33 @@ func (c *Client) GetEditionByISBN13(ctx context.Context, isbn13 string) (*models
 	}
 
 	return edition, nil
+}
+
+// GetEditionByISBN10 retrieves an edition by its ISBN-10. It mirrors
+// GetEditionByISBN13: the search is audiobook-format aware and returns the
+// first matching book, and the edition's book is the book of that search hit.
+func (c *Client) GetEditionByISBN10(ctx context.Context, isbn10 string) (*models.Edition, error) {
+	book, err := c.SearchBookByISBN10(ctx, isbn10)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find book by ISBN-10: %w", err)
+	}
+
+	if book == nil || book.ID == "" {
+		return nil, fmt.Errorf("%w: no book found with ISBN-10: %s", models.ErrEditionNotFound, isbn10)
+	}
+
+	if book.EditionID == "" {
+		return nil, fmt.Errorf("%w: no edition found for book with ID: %s", models.ErrEditionNotFound, book.ID)
+	}
+
+	return &models.Edition{
+		ID:     book.EditionID,
+		BookID: book.ID,
+		Title:  book.Title,
+		ASIN:   book.EditionASIN,
+		ISBN13: book.EditionISBN13,
+		ISBN10: book.EditionISBN10,
+	}, nil
 }
 
 // GetEditionByASIN retrieves an edition by its ASIN
@@ -2557,7 +2771,7 @@ func (c *Client) GetEditionByASIN(ctx context.Context, asin string) (*models.Edi
 	}
 
 	if book == nil || book.ID == "" {
-		return nil, fmt.Errorf("no book found with ASIN: %s", asin)
+		return nil, fmt.Errorf("%w: no book found with ASIN: %s", models.ErrEditionNotFound, asin)
 	}
 
 	// Get the edition ID from the book's EditionID field
@@ -2573,7 +2787,7 @@ func (c *Client) GetEditionByASIN(ctx context.Context, asin string) (*models.Edi
 			"book_id": book.ID,
 			"asin":    asin,
 		})
-		return nil, fmt.Errorf("no edition ID found for book with ASIN: %s", asin)
+		return nil, fmt.Errorf("%w: no edition ID found for book with ASIN: %s", models.ErrEditionNotFound, asin)
 	}
 
 	// Then get the edition details
@@ -2587,6 +2801,17 @@ func (c *Client) GetEditionByASIN(ctx context.Context, asin string) (*models.Edi
 
 // GetEdition retrieves edition details including book_id for a given edition_id
 func (c *Client) GetEdition(ctx context.Context, editionID string) (*models.Edition, error) {
+	return c.getEdition(ctx, editionID, true)
+}
+
+// GetEditionUncached retrieves edition details from Hardcover without reading
+// or writing the edition cache. Use it when the caller needs fresh existence
+// confirmation after an earlier lookup.
+func (c *Client) GetEditionUncached(ctx context.Context, editionID string) (*models.Edition, error) {
+	return c.getEdition(ctx, editionID, false)
+}
+
+func (c *Client) getEdition(ctx context.Context, editionID string, useCache bool) (*models.Edition, error) {
 	// Create logger with context
 	log := logger.WithContext(map[string]interface{}{
 		"edition_id": editionID,
@@ -2603,13 +2828,15 @@ func (c *Client) GetEdition(ctx context.Context, editionID string) (*models.Edit
 	}
 
 	// Check cache first
-	if cachedEdition, found := c.editionCache.Get(editionIDInt); found {
-		log.Debug("Edition found in cache", map[string]interface{}{
-			"edition_id": editionID,
-			"book_id":    cachedEdition.BookID,
-			"title":      cachedEdition.Title,
-		})
-		return cachedEdition, nil
+	if useCache && c.editionCache != nil {
+		if cachedEdition, found := c.editionCache.Get(editionIDInt); found {
+			log.Debug("Edition found in cache", map[string]interface{}{
+				"edition_id": editionID,
+				"book_id":    cachedEdition.BookID,
+				"title":      cachedEdition.Title,
+			})
+			return cachedEdition, nil
+		}
 	}
 
 	// Define the GraphQL query
@@ -2679,7 +2906,7 @@ func (c *Client) GetEdition(ctx context.Context, editionID string) (*models.Edit
 		log.Debug("Edition not found in response", map[string]interface{}{
 			"edition_id": editionID,
 		})
-		return nil, fmt.Errorf("edition not found: %s", editionID)
+		return nil, fmt.Errorf("%w: %s", models.ErrEditionNotFound, editionID)
 	}
 
 	// Get the first edition
@@ -2748,13 +2975,15 @@ func (c *Client) GetEdition(ctx context.Context, editionID string) (*models.Edit
 		"title":   editionModel.Title,
 	})
 
-	// Store in cache for future requests
-	c.editionCache.Set(editionIDInt, editionModel, 0) // Use default TTL (7 days)
-	log.Debug("Edition cached", map[string]interface{}{
-		"edition_id": editionID,
-		"book_id":    editionModel.BookID,
-		"title":      editionModel.Title,
-	})
+	if useCache && c.editionCache != nil {
+		// Store in cache for future requests
+		c.editionCache.Set(editionIDInt, editionModel, 0) // Use default TTL (7 days)
+		log.Debug("Edition cached", map[string]interface{}{
+			"edition_id": editionID,
+			"book_id":    editionModel.BookID,
+			"title":      editionModel.Title,
+		})
+	}
 
 	return editionModel, nil
 }
@@ -3083,7 +3312,39 @@ func (c *Client) GetUserBookID(ctx context.Context, editionID int) (int, error) 
 		})
 		return 0, fmt.Errorf("failed to get edition details: %w", err)
 	}
+	return c.lookupUserBookIDForEdition(ctx, editionID, edition, userID)
+}
 
+// GetUserBookIDWithEdition uses an edition snapshot that the caller has already
+// verified. It preserves positive user-book cache hits and performs a fresh
+// existence check on a cache miss without retrieving the edition again.
+func (c *Client) GetUserBookIDWithEdition(ctx context.Context, editionID int, edition *models.Edition) (int, error) {
+	log := c.logger.With(map[string]interface{}{
+		"editionID": editionID,
+		"method":    "GetUserBookIDWithEdition",
+	})
+	if edition == nil || edition.ID != strconv.Itoa(editionID) {
+		return 0, fmt.Errorf("verified edition does not match edition ID %d", editionID)
+	}
+	if userBookID, exists := c.userBookIDCache.Get(editionID); exists {
+		return userBookID, nil
+	}
+	userID, err := c.GetCurrentUserID(ctx)
+	if err != nil {
+		log.Error("Failed to get current user ID", map[string]interface{}{"error": err.Error()})
+		return 0, fmt.Errorf("failed to get current user ID: %w", err)
+	}
+	return c.lookupUserBookIDForEdition(ctx, editionID, edition, userID)
+}
+
+func (c *Client) lookupUserBookIDForEdition(ctx context.Context, editionID int, edition *models.Edition, userID int) (int, error) {
+	if edition == nil {
+		return 0, errors.New("hardcover returned no edition details")
+	}
+	log := c.logger.With(map[string]interface{}{
+		"editionID": editionID,
+		"method":    "GetUserBookID",
+	})
 	// Convert book ID to int
 	bookID, err := strconv.Atoi(edition.BookID)
 	if err != nil {
@@ -3395,18 +3656,15 @@ var statusNameToID = map[string]int{
 	"FINISHED":    3, // FINISHED is an alias for READ in the API
 }
 
-// CreateUserBook creates a new user book entry for the given edition ID and status
+// CreateUserBook creates a new user book entry for the given edition ID and status.
 func (c *Client) CreateUserBook(ctx context.Context, editionID, status string) (string, error) {
 	if c.dryRun {
 		c.logSkippedMutation("CreateUserBook")
 		return "-1", nil
 	}
-
-	// First, get the edition to ensure it exists and get the book_id
 	c.debugRequestIntent(c.logger, "Getting edition details for user book creation", map[string]interface{}{
 		"editionID": editionID,
 	})
-
 	edition, err := c.GetEdition(ctx, editionID)
 	if err != nil {
 		c.logger.Error("Failed to get edition details", map[string]interface{}{
@@ -3415,12 +3673,27 @@ func (c *Client) CreateUserBook(ctx context.Context, editionID, status string) (
 		})
 		return "", errors.New("failed to get edition details")
 	}
-
 	c.logger.Debug("Retrieved edition details", map[string]interface{}{
 		"editionID": editionID,
 		"bookID":    edition.BookID,
 	})
+	return c.createUserBookWithEdition(ctx, editionID, status, edition)
+}
 
+// CreateUserBookWithEdition inserts a user book using a verified edition
+// snapshot so the caller does not need a second edition lookup.
+func (c *Client) CreateUserBookWithEdition(ctx context.Context, editionID, status string, edition *models.Edition) (string, error) {
+	if c.dryRun {
+		c.logSkippedMutation("CreateUserBook")
+		return "-1", nil
+	}
+	if edition == nil || edition.ID != editionID {
+		return "", fmt.Errorf("verified edition does not match edition ID %s", editionID)
+	}
+	return c.createUserBookWithEdition(ctx, editionID, status, edition)
+}
+
+func (c *Client) createUserBookWithEdition(ctx context.Context, editionID, status string, edition *models.Edition) (string, error) {
 	// Get status ID based on status string
 	statusID, ok := statusNameToID[status]
 	if !ok {

@@ -72,6 +72,12 @@ func New(addr string, multiUserService *multiuser.MultiUserService, authService 
 	apiMux.HandleFunc("PUT /api/profiles/{id}", s.apiHandler.UpdateProfile)
 	apiMux.HandleFunc("DELETE /api/profiles/{id}", s.apiHandler.DeleteProfile)
 	apiMux.HandleFunc("PUT /api/profiles/{id}/config", s.apiHandler.UpdateProfileConfig)
+	apiMux.HandleFunc("GET /api/profiles/{id}/edition-capability", s.apiHandler.GetEditionCapability)
+	apiMux.HandleFunc("POST /api/profiles/{id}/edition-capability/refresh", s.apiHandler.RefreshEditionCapability)
+	apiMux.HandleFunc("GET /api/profiles/{id}/edition-drafts/source/{itemID}", s.apiHandler.GetEditionSourceDraft)
+	apiMux.HandleFunc("POST /api/profiles/{id}/edition-drafts/create", s.apiHandler.CreateEditionFromDraft)
+	apiMux.HandleFunc("POST /api/profiles/{id}/edition-drafts/check-import", s.apiHandler.CheckEditionImport)
+	apiMux.HandleFunc("DELETE /api/profiles/{id}/edition-associations/{itemID}", s.apiHandler.ForgetEditionAssociation)
 	apiMux.HandleFunc("POST /api/profiles/{id}/sync", s.apiHandler.StartSync)
 	apiMux.HandleFunc("DELETE /api/profiles/{id}/sync", s.apiHandler.CancelSync)
 	apiMux.HandleFunc("GET /api/profiles/{id}/runs/{runID}/details", s.apiHandler.GetRunDetails)
@@ -80,7 +86,7 @@ func New(addr string, multiUserService *multiuser.MultiUserService, authService 
 	// prefix in the mux patterns: StripPrefix would operate on URL.Path after
 	// decoding escaped delimiters and could make legacy IDs containing an
 	// encoded slash unrouteable.
-	handler.Handle("/api/", s.authMiddleware.RequireAuth(apiMux))
+	handler.Handle("/api/", s.authMiddleware.CSRFProtection(s.authMiddleware.RequireAuth(apiMux)))
 
 	// Static web UI files (no auth required)
 	handler.Handle("/", http.HandlerFunc(s.handleStaticFiles))
@@ -93,7 +99,9 @@ func New(addr string, multiUserService *multiuser.MultiUserService, authService 
 
 	// Set timeouts
 	s.server.ReadTimeout = 10 * time.Second
-	s.server.WriteTimeout = 30 * time.Second
+	// Edition creation may take 65 seconds; leave time for the handler to
+	// serialize and write its response after completing the remote mutation.
+	s.server.WriteTimeout = 75 * time.Second
 	s.server.IdleTimeout = 120 * time.Second
 
 	return s

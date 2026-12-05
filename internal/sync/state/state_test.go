@@ -1,6 +1,7 @@
 package state
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -108,10 +109,35 @@ func TestLoadState_RejectsUnknownVersion(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "state.json")
-	require.NoError(t, os.WriteFile(path, []byte(`{"version":"4.0","books":{}}`), 0644))
+	require.NoError(t, os.WriteFile(path, []byte(`{"version":"5.0","books":{}}`), 0644))
 	_, err := LoadState(path)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "unsupported state version")
+}
+
+func TestLoadState_V3PreservesCheckpointsWhenMigrated(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	contents := `{"version":"3.0","books":{"item":{"lastProgress":0.75,"lastUpdated":42,"status":"IN_PROGRESS","userBookID":"123","hasProgressSeconds":true},"item:456":{"lastProgress":0.75,"lastUpdated":42,"status":"IN_PROGRESS"}}}`
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0644))
+
+	state, err := LoadState(path)
+	require.NoError(t, err)
+	assert.Equal(t, CurrentVersion, state.Version)
+	assert.Equal(t, Book{
+		LastProgress:       0.75,
+		LastUpdated:        42,
+		Status:             "IN_PROGRESS",
+		UserBookID:         "123",
+		HasProgressSeconds: true,
+	}, state.Books["item"])
+	assert.Equal(t, 0.75, state.Books["item:456"].LastProgress)
+
+	require.NoError(t, state.Save(path))
+	reloaded, err := LoadState(path)
+	require.NoError(t, err)
+	assert.Equal(t, state.Books, reloaded.Books)
 }
 
 func TestLoadState_InvalidJSON(t *testing.T) {
@@ -156,6 +182,201 @@ func TestSaveAndLoad(t *testing.T) {
 	require.True(t, exists)
 	assert.Equal(t, 0.5, book.LastProgress)
 	assert.Equal(t, "IN_PROGRESS", book.Status)
+}
+
+func TestAssociationPersistsWithCheckpointAndSurvivesCheckpointUpdates(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	state := NewState()
+	state.UpdateBook("item", 0.4, "IN_PROGRESS")
+	association := Association{
+		ABSItemID:          "item",
+		SourceASIN:         " B012345678 ",
+		SourceISBN10:       "0-306-40615-2",
+		SourceISBN13:       "978-0-306-40615-7",
+		Correction:         "B012345678@UK",
+		RegionalExternalID: "B012345678:UK",
+		HardcoverBookID:    "101",
+		HardcoverEditionID: "202",
+		ReadingFormat:      "audiobook",
+		Provenance:         "audible_mapping",
+	}
+	require.NoError(t, state.SetAssociation(association))
+	state.UpdateBook("item:202", 0.5, "IN_PROGRESS")
+	state.SetHasProgressSeconds("item:202")
+	require.Equal(t, association, mustGetAssociation(t, state, "item"))
+
+	require.NoError(t, state.Save(path))
+	reloaded, err := LoadState(path)
+	require.NoError(t, err)
+	got, ok := reloaded.GetAssociation("item")
+	require.True(t, ok)
+	assert.Equal(t, association, got)
+	assert.Equal(t, 0.5, reloaded.Books["item"].LastProgress)
+	assert.True(t, reloaded.Books["item"].HasProgressSeconds)
+}
+
+func TestAssociationAudnexusConfirmedAtOmitsZeroAndPersistsConfirmation(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	confirmedAt := time.Date(2026, time.June, 5, 14, 30, 0, 0, time.UTC)
+	state := NewState()
+	for _, association := range []Association{
+		{ABSItemID: "item-zero", HardcoverBookID: "1", HardcoverEditionID: "2"},
+		{ABSItemID: "item-confirmed", HardcoverBookID: "3", HardcoverEditionID: "4", AudnexusConfirmedAt: confirmedAt},
+	} {
+		require.NoError(t, state.SetAssociation(association))
+	}
+	require.NoError(t, state.Save(path))
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var saved struct {
+		Books map[string]json.RawMessage `json:"books"`
+	}
+	require.NoError(t, json.Unmarshal(data, &saved))
+	associationJSON := func(itemID string) map[string]json.RawMessage {
+		t.Helper()
+		var book struct {
+			Association map[string]json.RawMessage `json:"association"`
+		}
+		require.NoError(t, json.Unmarshal(saved.Books[itemID], &book))
+		return book.Association
+	}
+	assert.NotContains(t, associationJSON("item-zero"), "audnexusConfirmedAt")
+	assert.Contains(t, associationJSON("item-confirmed"), "audnexusConfirmedAt")
+
+	reloaded, err := LoadState(path)
+	require.NoError(t, err)
+	zero, ok := reloaded.GetAssociation("item-zero")
+	require.True(t, ok)
+	assert.True(t, zero.AudnexusConfirmedAt.IsZero())
+	confirmed, ok := reloaded.GetAssociation("item-confirmed")
+	require.True(t, ok)
+	assert.Equal(t, confirmedAt, confirmed.AudnexusConfirmedAt)
+}
+
+func TestAssociationAudnexusAuditSnapshotPersistsAndReturnsIndependentSlices(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "state.json")
+	state := NewState()
+	audit := &AudnexusAuditRecord{
+		ASIN: "B012345678", Title: "Reviewed title", Authors: []string{"Reviewed author"},
+		Series: []string{"Reviewed series"},
+	}
+	require.NoError(t, state.SetAssociation(Association{
+		ABSItemID: "item-audited", HardcoverBookID: "42", HardcoverEditionID: "84",
+		ReadingFormat: "audiobook", AudnexusAudit: audit,
+	}))
+	audit.Authors[0] = "caller mutated input"
+
+	stored, ok := state.GetAssociation("item-audited")
+	require.True(t, ok)
+	assert.Equal(t, "Reviewed author", stored.AudnexusAudit.Authors[0])
+	stored.AudnexusAudit.Authors[0] = "caller mutated result"
+	storedAgain, ok := state.GetAssociation("item-audited")
+	require.True(t, ok)
+	assert.Equal(t, "Reviewed author", storedAgain.AudnexusAudit.Authors[0])
+
+	require.NoError(t, state.Save(path))
+	reloaded, err := LoadState(path)
+	require.NoError(t, err)
+	reloadedAssociation, ok := reloaded.GetAssociation("item-audited")
+	require.True(t, ok)
+	assert.Equal(t, "B012345678", reloadedAssociation.AudnexusAudit.ASIN)
+	assert.Equal(t, "Reviewed title", reloadedAssociation.AudnexusAudit.Title)
+	assert.Equal(t, []string{"Reviewed author"}, reloadedAssociation.AudnexusAudit.Authors)
+	assert.Equal(t, []string{"Reviewed series"}, reloadedAssociation.AudnexusAudit.Series)
+}
+
+func mustGetAssociation(t *testing.T, state *State, itemID string) Association {
+	t.Helper()
+	association, ok := state.GetAssociation(itemID)
+	require.True(t, ok)
+	return association
+}
+
+func TestRemoveAssociationClearsOnlyAssociatedCheckpoints(t *testing.T) {
+	t.Parallel()
+
+	state := NewState()
+	state.UpdateBook("item", 0.4, "IN_PROGRESS")
+	state.UpdateBook("item:202", 0.4, "IN_PROGRESS")
+	state.UpdateBook("item-other:202", 0.8, "IN_PROGRESS")
+	association := Association{ABSItemID: "item", HardcoverBookID: "101", HardcoverEditionID: "202"}
+	require.NoError(t, state.SetAssociation(association))
+
+	previous, removed := state.RemoveAssociation("item")
+	require.True(t, removed)
+	assert.Equal(t, association, previous)
+	assert.NotContains(t, state.Books, "item")
+	assert.NotContains(t, state.Books, "item:202")
+	assert.Contains(t, state.Books, "item-other:202")
+	assert.True(t, state.IsDirty())
+
+	state.UpdateBook("item", 0.9, "IN_PROGRESS")
+	require.NoError(t, state.Save(filepath.Join(t.TempDir(), "state.json")))
+	assert.False(t, state.IsDirty())
+	_, removed = state.RemoveAssociation("item")
+	assert.False(t, removed)
+	assert.Equal(t, 0.9, state.Books["item"].LastProgress)
+}
+
+func TestInvalidateItemCheckpointsClearsOnlyTargetCheckpoints(t *testing.T) {
+	t.Parallel()
+
+	state := NewState()
+	state.UpdateBook("item", 0.4, "IN_PROGRESS")
+	state.SetHasProgressSeconds("item")
+	state.UpdateBook("item:edition", 0.5, "IN_PROGRESS")
+	state.SetHasProgressSeconds("item:edition")
+	state.UpdateBook("item-other:edition", 0.8, "IN_PROGRESS")
+	association := Association{ABSItemID: "item", HardcoverBookID: "101", HardcoverEditionID: "202"}
+	require.NoError(t, state.SetAssociation(association))
+
+	state.InvalidateItemCheckpoints("item")
+
+	base, exists := state.GetBookState("item")
+	require.True(t, exists, "base entry must retain its association")
+	assert.Equal(t, Book{Association: &association}, base)
+	assert.True(t, state.NeedsSync("item", 0.4, "IN_PROGRESS", 0.001))
+	assert.NotContains(t, state.Books, "item:edition")
+	assert.Contains(t, state.Books, "item-other:edition")
+	assert.True(t, state.IsDirty())
+
+	require.NoError(t, state.Save(filepath.Join(t.TempDir(), "state.json")))
+	state.InvalidateItemCheckpoints("item")
+	assert.False(t, state.IsDirty(), "invalidating an already-clear item should be a no-op")
+}
+
+func TestSetAssociationRequiresItemAndHardcoverIDs(t *testing.T) {
+	t.Parallel()
+
+	state := NewState()
+	assert.Error(t, state.SetAssociation(Association{HardcoverBookID: "1", HardcoverEditionID: "2"}))
+	assert.Error(t, state.SetAssociation(Association{ABSItemID: "item", HardcoverBookID: "1"}))
+	assert.False(t, state.IsDirty())
+}
+
+func TestSaveFailurePreservesExistingTargetAndDirtyState(t *testing.T) {
+	t.Parallel()
+
+	targetDir := filepath.Join(t.TempDir(), "existing-directory")
+	require.NoError(t, os.MkdirAll(targetDir, 0755))
+	sentinelPath := filepath.Join(targetDir, "sentinel")
+	require.NoError(t, os.WriteFile(sentinelPath, []byte("untouched"), 0600))
+	state := NewState()
+	state.UpdateBook("item", 0.5, "IN_PROGRESS")
+
+	err := state.Save(targetDir)
+	require.Error(t, err)
+	assert.True(t, state.IsDirty())
+	sentinel, readErr := os.ReadFile(sentinelPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, []byte("untouched"), sentinel)
 }
 
 func TestSavePreservesSymlinkTarget(t *testing.T) {
@@ -485,4 +706,25 @@ func TestCustomStatePath(t *testing.T) {
 	book, exists := loadedState.GetBookState("test:123")
 	require.True(t, exists)
 	assert.Equal(t, 0.5, book.LastProgress)
+}
+
+func TestSourceIdentifiers(t *testing.T) {
+	tests := []struct {
+		name                         string
+		rawASIN, rawISBN             string
+		wantASIN, wantISBN10, want13 string
+	}{
+		{name: "hyphenated ISBN-10", rawASIN: " B0SOURCE12 ", rawISBN: " 0-306-40615-2 ", wantASIN: "B0SOURCE12", wantISBN10: "0-306-40615-2"},
+		{name: "ISBN-13 keeps reported form", rawISBN: "978-0-306-40615-7", want13: "978-0-306-40615-7"},
+		{name: "malformed ISBN is retained", rawISBN: "12345", want13: "12345"},
+		{name: "no identifiers"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			asin, isbn10, isbn13 := SourceIdentifiers(test.rawASIN, test.rawISBN)
+			assert.Equal(t, test.wantASIN, asin)
+			assert.Equal(t, test.wantISBN10, isbn10)
+			assert.Equal(t, test.want13, isbn13)
+		})
+	}
 }

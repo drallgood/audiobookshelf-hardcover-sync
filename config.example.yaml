@@ -18,6 +18,9 @@ logging:
 audiobookshelf:
   url: "https://your-audiobookshelf-instance.com"
   token: "your-audiobookshelf-token"
+  # Deployment-wide destination policy: allow_private (default; LAN, Docker,
+  # loopback, HTTP or HTTPS) or public_only (public addresses over HTTPS only)
+  network_trust: "allow_private"
   # Audnexus region for non-US Audible ASIN lookups (ca, uk, au, de, fr, us)
   # Leave empty for default behavior (no region filter)
   audnexus_region: ""
@@ -65,6 +68,9 @@ sync:
   
   # Mark synced books as owned in Hardcover
   sync_owned: true
+  # Days to reuse ownership confirmations (default: 30). Set 0 to check every
+  # time ownership is processed. Environment: SYNC_OWNERSHIP_RECHECK_DAYS.
+  ownership_recheck_days: 30
   
   # Enable dry run mode (no changes will be made)
   dry_run: false

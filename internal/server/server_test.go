@@ -25,6 +25,7 @@ import (
 
 type routeTestFixture struct {
 	dataDir string
+	db      *database.Database
 	repo    *database.Repository
 	server  *Server
 }
@@ -58,9 +59,15 @@ func newRouteTestFixture(t *testing.T, authEnabled bool) *routeTestFixture {
 
 	return &routeTestFixture{
 		dataDir: dataDir,
+		db:      db,
 		repo:    repo,
 		server:  New("", multiUserService, authService, logger.Get()),
 	}
+}
+
+func TestServerWriteTimeoutCoversEditionCreateBudget(t *testing.T) {
+	fixture := newRouteTestFixture(t, false)
+	require.Greater(t, fixture.server.server.WriteTimeout, 65*time.Second)
 }
 
 func (f *routeTestFixture) request(method, path string, body []byte) *httptest.ResponseRecorder {

@@ -2,9 +2,12 @@ package sync
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -14,8 +17,10 @@ import (
 	"unicode"
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audnex"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/isbn"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/mismatch"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
@@ -31,10 +36,34 @@ var (
 	// These errors preserve the distinction between a completed search with no
 	// result and a lookup that could not be completed. Callers should use
 	// errors.Is rather than inspect rendered error text.
-	errHardcoverBookNotFound = errors.New("hardcover book not found")
-	errHardcoverLookupFailed = errors.New("hardcover lookup failed")
-	errHardcoverTitleOnly    = errors.New("found by title/author only")
+	errHardcoverBookNotFound  = errors.New("hardcover book not found")
+	errHardcoverLookupFailed  = errors.New("hardcover lookup failed")
+	errHardcoverTitleOnly     = errors.New("found by title/author only")
+	errAudibleImportAvailable = errors.New("audible import available")
 )
+
+const reasonRetryableHardcoverASINLookup = "Temporary Hardcover ASIN lookup failure; this item will be retried on the next sync."
+const reasonHardcoverLookupFailed = "Hardcover identifier lookup could not be completed."
+
+type editionBoundMutationError struct {
+	editionID string
+	err       error
+}
+
+func (e *editionBoundMutationError) Error() string {
+	return e.err.Error()
+}
+
+func (e *editionBoundMutationError) Unwrap() error {
+	return e.err
+}
+
+func withEditionBoundMutation(err error, editionID string) error {
+	if err == nil || editionID == "" {
+		return err
+	}
+	return &editionBoundMutationError{editionID: editionID, err: err}
+}
 
 // progressUpdateInfo stores information about the last progress update for a book
 type progressUpdateInfo struct {
@@ -89,54 +118,125 @@ func (c OutcomeCounts) Total() int32 {
 // BookOutcomeRecord describes one attempted item. Records are keyed by the
 // Audiobookshelf item ID and replaced if a caller retries the same item.
 type BookOutcomeRecord struct {
-	BookID                 string      `json:"book_id"`
-	Outcome                SyncOutcome `json:"outcome"`
-	Title                  string      `json:"title,omitempty"`
-	Author                 string      `json:"author,omitempty"`
-	ASIN                   string      `json:"asin,omitempty"`
-	ISBN                   string      `json:"isbn,omitempty"`
-	CoverURL               string      `json:"cover_url,omitempty"`
-	Format                 string      `json:"format,omitempty"`
-	Series                 string      `json:"series,omitempty"`
-	SeriesNumber           string      `json:"series_number,omitempty"`
-	Reason                 string      `json:"reason,omitempty"`
-	Error                  string      `json:"error,omitempty"`
-	MatchMethod            string      `json:"match_method,omitempty"`
-	HardcoverBookID        string      `json:"hardcover_book_id,omitempty"`
-	EditionID              string      `json:"edition_id,omitempty"`
-	HardcoverTitle         string      `json:"hardcover_title,omitempty"`
-	HardcoverAuthor        string      `json:"hardcover_author,omitempty"`
-	HardcoverPublishedYear string      `json:"hardcover_published_year,omitempty"`
-	HardcoverCoverURL      string      `json:"hardcover_cover_url,omitempty"`
-	HardcoverPublisher     string      `json:"hardcover_publisher,omitempty"`
-	HardcoverASIN          string      `json:"hardcover_asin,omitempty"`
-	HardcoverISBN          string      `json:"hardcover_isbn,omitempty"`
-	HardcoverSlug          string      `json:"hardcover_slug,omitempty"`
-	HardcoverSeries        string      `json:"hardcover_series,omitempty"`
-	HardcoverSeriesNumber  string      `json:"hardcover_series_number,omitempty"`
-	UpdatedAt              time.Time   `json:"updated_at"`
+	EditionAdded           bool                 `json:"edition_added,omitempty"`
+	EditionAction          *EditionActionRecord `json:"edition_action,omitempty"`
+	BookID                 string               `json:"book_id"`
+	Outcome                SyncOutcome          `json:"outcome"`
+	Title                  string               `json:"title,omitempty"`
+	Author                 string               `json:"author,omitempty"`
+	ASIN                   string               `json:"asin,omitempty"`
+	ISBN                   string               `json:"isbn,omitempty"`
+	SourceASIN             string               `json:"source_asin,omitempty"`
+	SourceISBN10           string               `json:"source_isbn_10,omitempty"`
+	SourceISBN13           string               `json:"source_isbn_13,omitempty"`
+	CoverURL               string               `json:"cover_url,omitempty"`
+	Format                 string               `json:"format,omitempty"`
+	Series                 string               `json:"series,omitempty"`
+	SeriesNumber           string               `json:"series_number,omitempty"`
+	Reason                 string               `json:"reason,omitempty"`
+	Error                  string               `json:"error,omitempty"`
+	MatchMethod            string               `json:"match_method,omitempty"`
+	HardcoverBookID        string               `json:"hardcover_book_id,omitempty"`
+	EditionID              string               `json:"edition_id,omitempty"`
+	HardcoverTitle         string               `json:"hardcover_title,omitempty"`
+	HardcoverAuthor        string               `json:"hardcover_author,omitempty"`
+	HardcoverPublishedYear string               `json:"hardcover_published_year,omitempty"`
+	HardcoverCoverURL      string               `json:"hardcover_cover_url,omitempty"`
+	HardcoverPublisher     string               `json:"hardcover_publisher,omitempty"`
+	HardcoverASIN          string               `json:"hardcover_asin,omitempty"`
+	HardcoverISBN          string               `json:"hardcover_isbn,omitempty"`
+	HardcoverSlug          string               `json:"hardcover_slug,omitempty"`
+	HardcoverSeries        string               `json:"hardcover_series,omitempty"`
+	HardcoverSeriesNumber  string               `json:"hardcover_series_number,omitempty"`
+	UpdatedAt              time.Time            `json:"updated_at"`
+}
+
+// IsAudiobookIdentifierFallbackRecord reports whether an ISBN or edition-ASIN
+// audiobook match can use the user-confirmed Audible import workflow.
+func IsAudiobookIdentifierFallbackRecord(record BookOutcomeRecord) bool {
+	if !strings.EqualFold(strings.TrimSpace(record.Format), models.ReadingFormatAudiobook) {
+		return false
+	}
+	if record.MatchMethod != "isbn" && record.MatchMethod != string(hardcover.ASINMatchEditionASIN) {
+		return false
+	}
+	switch record.Outcome {
+	case OutcomeSynced, OutcomeAlreadyCurrent, OutcomeSkipped:
+	default:
+		return false
+	}
+	asin := record.SourceASIN
+	if strings.TrimSpace(asin) == "" {
+		asin = record.ASIN
+	}
+	_, valid := audnex.CanonicalASIN(asin)
+	return valid
+}
+
+// EditionActionRecord exposes the server-persisted state of a user-confirmed
+// edition request for this exact run and Audiobookshelf item.
+type EditionActionRecord struct {
+	Outcome       string                      `json:"outcome"`
+	HTTPStatus    int                         `json:"http_status"`
+	Error         string                      `json:"error,omitempty"`
+	ErrorCode     string                      `json:"error_code,omitempty"`
+	Data          *EditionActionData          `json:"data,omitempty"`
+	SubmittedBody *EditionActionSubmittedBody `json:"submitted_body,omitempty"`
+}
+
+// EditionActionData carries verified result details or a signed read-only
+// recovery capability. Persisted payloads are encrypted by the database layer.
+type EditionActionData struct {
+	AudibleIdentifier   string                     `json:"audible_identifier,omitempty"`
+	AudnexusAudit       *state.AudnexusAuditRecord `json:"audnexus_audit,omitempty"`
+	HardcoverBookID     string                     `json:"hardcover_book_id,omitempty"`
+	HardcoverEditionID  string                     `json:"hardcover_edition_id,omitempty"`
+	RecoveryToken       string                     `json:"recovery_token,omitempty"`
+	RecoveryExpiresAt   int64                      `json:"recovery_expires_at,omitempty"`
+	ReadingFormatID     string                     `json:"reading_format_id,omitempty"`
+	HardcoverEditionURL string                     `json:"hardcover_edition_url,omitempty"`
+	Guidance            string                     `json:"guidance,omitempty"`
+}
+
+// EditionActionSubmittedBody preserves the user's edited create fields so a
+// later browser session can reconstruct a safe retry after a definitive
+// not_submitted result.
+type EditionActionSubmittedBody struct {
+	RunID             string  `json:"run_id"`
+	ABSItemID         string  `json:"abs_item_id"`
+	AudibleIdentifier string  `json:"audible_identifier,omitempty"`
+	AudnexusConfirmed bool    `json:"audnexus_confirmed,omitempty"`
+	Title             *string `json:"title,omitempty"`
+	Subtitle          *string `json:"subtitle,omitempty"`
+	ASIN              *string `json:"asin,omitempty"`
+	ISBN10            *string `json:"isbn_10,omitempty"`
+	ISBN13            *string `json:"isbn_13,omitempty"`
+	ReleaseDate       *string `json:"release_date,omitempty"`
+	EditionFormat     *string `json:"edition_format,omitempty"`
+	Resync            bool    `json:"resync,omitempty"`
 }
 
 // SyncSnapshot is a coherent, current-run view for status/API callers.
 // GetSnapshot returns deep-copied slices so callers can safely retain or
 // modify a response while the sync continues.
 type SyncSnapshot struct {
-	ProfileID           string              `json:"profile_id,omitempty"`
-	AudiobookshelfURL   string              `json:"audiobookshelf_url,omitempty"`
-	RunID               string              `json:"run_id,omitempty"`
-	QueuedAt            time.Time           `json:"queued_at,omitempty"`
-	ProcessingStartedAt time.Time           `json:"processing_started_at,omitempty"`
-	LastActivityAt      time.Time           `json:"last_activity_at,omitempty"`
-	LastProcessedAt     time.Time           `json:"last_processed_at,omitempty"`
-	FinishedAt          time.Time           `json:"finished_at,omitempty"`
-	DryRun              bool                `json:"dry_run"`
-	RunError            string              `json:"run_error,omitempty"`
-	UnattemptedCount    int32               `json:"unattempted_count"`
-	State               string              `json:"state,omitempty"`
-	BooksTotal          int32               `json:"books_total"`
-	ProcessedSoFar      int32               `json:"processed_so_far"`
-	OutcomeCounts       OutcomeCounts       `json:"outcome_counts"`
-	BookOutcomes        []BookOutcomeRecord `json:"book_outcomes"`
+	ProfileID                 string              `json:"profile_id,omitempty"`
+	AudiobookshelfURL         string              `json:"audiobookshelf_url,omitempty"`
+	RunID                     string              `json:"run_id,omitempty"`
+	QueuedAt                  time.Time           `json:"queued_at,omitempty"`
+	ProcessingStartedAt       time.Time           `json:"processing_started_at,omitempty"`
+	LastActivityAt            time.Time           `json:"last_activity_at,omitempty"`
+	LastProcessedAt           time.Time           `json:"last_processed_at,omitempty"`
+	FinishedAt                time.Time           `json:"finished_at,omitempty"`
+	DryRun                    bool                `json:"dry_run"`
+	RunError                  string              `json:"run_error,omitempty"`
+	UnattemptedCount          int32               `json:"unattempted_count"`
+	State                     string              `json:"state,omitempty"`
+	BooksTotal                int32               `json:"books_total"`
+	ProcessedSoFar            int32               `json:"processed_so_far"`
+	OutcomeCounts             OutcomeCounts       `json:"outcome_counts"`
+	BookOutcomes              []BookOutcomeRecord `json:"book_outcomes"`
+	EditionActionsUnavailable bool                `json:"edition_actions_unavailable,omitempty"`
 }
 
 // processBookOutcomeReporterKey carries a best-effort outcome callback through
@@ -205,21 +305,28 @@ func hasReliableEmbeddedProgress(book models.AudiobookshelfBook) bool {
 	return book.Progress.CurrentTime > 0 && book.Media.Duration > 0
 }
 
-// Service handles the synchronization between Audiobookshelf and Hardcover
+// HardcoverSyncClient is the Hardcover client contract required by sync.
+// Sync needs an uncached edition lookup to distinguish a deleted edition from
+// a stale cached result before removing a saved association.
+// Exact edition-ASIN lookup is required before offering an Audible import.
+type HardcoverSyncClient interface {
+	hardcover.HardcoverClientInterface
+	GetEditionUncached(context.Context, string) (*models.Edition, error)
+	SearchBookByEditionASINResult(context.Context, string) (*hardcover.ASINLookupResult, error)
+}
+
+// Service handles the synchronization between Audiobookshelf and Hardcover.
 type Service struct {
 	audiobookshelf                  audiobookshelf.AudiobookshelfClientInterface
-	hardcover                       hardcover.HardcoverClientInterface
+	hardcover                       HardcoverSyncClient
 	findExistingUserBookForBookFunc func(context.Context, int64) (int64, error)
 	config                          *config.Config
 	log                             *logger.Logger
 	state                           *state.State
 	statePath                       string
-	lastProgressUpdates             map[string]progressUpdateInfo    // Cache of last progress updates
-	lastProgressMutex               sync.RWMutex                     // Mutex to protect the cache
-	asinCache                       map[string]*models.HardcoverBook // Cache for ASIN lookups (in-memory)
-	asinCacheMutex                  sync.RWMutex                     // Mutex to protect ASIN cache
-	persistentCache                 *PersistentASINCache             // Persistent ASIN cache across runs
-	userBookCache                   *PersistentUserBookCache         // Persistent user book cache
+	lastProgressUpdates             map[string]progressUpdateInfo // Cache of last progress updates
+	lastProgressMutex               sync.RWMutex                  // Mutex to protect the cache
+	userBookCache                   *PersistentUserBookCache      // Persistent user book cache
 	runStateMutex                   sync.RWMutex
 	booksTotal                      int32
 	// Outcome state is scoped to this service instance and protected by the
@@ -255,7 +362,7 @@ type Service struct {
 }
 
 // hardcoverDailyQuotaPaused is intentionally optional for test clients and
-// alternate implementations of HardcoverClientInterface.
+// alternate implementations of HardcoverSyncClient.
 func (s *Service) hardcoverDailyQuotaPaused() bool {
 	client, ok := s.hardcover.(interface{ DailyQuotaPaused() bool })
 	return ok && client.DailyQuotaPaused()
@@ -300,7 +407,7 @@ func (s *Service) RequestCancellation() bool {
 // accepted run. runID is opaque and is retained exactly as supplied. queuedAt
 // is the accepted-start timestamp; when omitted for a non-empty run ID, the
 // current UTC time is used so a queued snapshot exists before execution.
-func NewServiceWithRunIdentity(absClient *audiobookshelf.Client, hcClient hardcover.HardcoverClientInterface, cfg *config.Config, runID string, queuedAt time.Time) (*Service, error) {
+func NewServiceWithRunIdentity(absClient *audiobookshelf.Client, hcClient HardcoverSyncClient, cfg *config.Config, runID string, queuedAt time.Time) (*Service, error) {
 	if client, ok := hcClient.(*hardcover.Client); ok {
 		client.SetDryRun(cfg.Sync.DryRun)
 	}
@@ -318,8 +425,6 @@ func NewServiceWithRunIdentity(absClient *audiobookshelf.Client, hcClient hardco
 		log:                    logger.Get(),
 		statePath:              cfg.Sync.StateFile,
 		lastProgressUpdates:    make(map[string]progressUpdateInfo),
-		asinCache:              make(map[string]*models.HardcoverBook),
-		persistentCache:        NewPersistentASINCache(cfg.Paths.CacheDir),
 		userBookCache:          NewPersistentUserBookCache(cfg.Paths.CacheDir),
 		mismatchCollector:      mismatch.NewCollector(),
 		outcomeRecords:         make(map[string]BookOutcomeRecord),
@@ -330,32 +435,15 @@ func NewServiceWithRunIdentity(absClient *audiobookshelf.Client, hcClient hardco
 		runIdentityInjected:    runID != "",
 		libraryCandidateTotals: make(map[string]int),
 		createdReadsThisRun:    make(map[int64]struct{}),
+		state:                  state.NewState(),
 	}
 	if svc.runIdentityInjected {
 		svc.runState = string(RunPhaseQueued)
 		svc.lastActivityAt = queuedAt
 	}
 
-	// Load or create state
-	var err error
-	svc.state, err = state.LoadState(svc.statePath)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load state: %w", err)
-	}
-
-	// Load persistent ASIN cache
-	if err := svc.persistentCache.Load(); err != nil {
-		svc.log.Warn("Failed to load persistent ASIN cache, starting with empty cache", map[string]interface{}{
-			"error": err.Error(),
-		})
-	} else {
-		total, successful, failed := svc.persistentCache.Stats()
-		svc.log.Debug("Loaded persistent ASIN cache", map[string]interface{}{
-			"total_entries":      total,
-			"successful_lookups": successful,
-			"failed_lookups":     failed,
-		})
-	}
+	// Sync reloads state only after it has acquired the cross-process state
+	// lock. Keep an empty state available for service helpers before a run.
 
 	// Load persistent user book cache
 	if err := svc.userBookCache.Load(); err != nil {
@@ -372,59 +460,6 @@ func NewServiceWithRunIdentity(absClient *audiobookshelf.Client, hcClient hardco
 	}
 
 	return svc, nil
-}
-
-// getASINFromCache retrieves a cached ASIN lookup result
-// Checks in-memory cache first, then persistent cache
-func (s *Service) getASINFromCache(asin string) (*models.HardcoverBook, bool) {
-	// Check in-memory cache first (fastest)
-	s.asinCacheMutex.RLock()
-	book, exists := s.asinCache[asin]
-	s.asinCacheMutex.RUnlock()
-
-	if exists && book != nil {
-		return book, true
-	}
-
-	// Check persistent cache
-	book, exists = s.persistentCache.Get(asin)
-	if exists && book != nil {
-		// Promote to in-memory cache for faster access
-		s.asinCacheMutex.Lock()
-		s.asinCache[asin] = book
-		s.asinCacheMutex.Unlock()
-
-		s.log.Debug("Promoted ASIN from persistent to in-memory cache", map[string]interface{}{
-			"asin": asin,
-		})
-		return book, true
-	}
-
-	// Nil entries were used by older versions to cache technical lookup
-	// failures. Treat them as misses so a transient error is retried.
-	return nil, false
-}
-
-// setASINInCache stores an ASIN lookup result in both caches
-func (s *Service) setASINInCache(asin string, book *models.HardcoverBook) {
-	if book == nil {
-		return
-	}
-	// Store in in-memory cache
-	s.asinCacheMutex.Lock()
-	s.asinCache[asin] = book
-	s.asinCacheMutex.Unlock()
-
-	// Store in persistent cache
-	s.persistentCache.Set(asin, book)
-}
-
-// clearASINCache clears only the in-memory ASIN cache (persistent cache remains)
-func (s *Service) clearASINCache() {
-	s.asinCacheMutex.Lock()
-	s.asinCache = make(map[string]*models.HardcoverBook)
-	s.asinCacheMutex.Unlock()
-	s.log.Debug("Cleared in-memory ASIN cache for new sync (persistent cache preserved)", nil)
 }
 
 func outcomeCountPointer(counts *OutcomeCounts, outcome SyncOutcome) *int32 {
@@ -461,10 +496,52 @@ func classifyBookLookupOutcome(err error) SyncOutcome {
 	if errors.Is(err, errHardcoverTitleOnly) {
 		return OutcomeNeedsReview
 	}
+	if errors.Is(err, hardcover.ErrASINLookupConflict) {
+		return OutcomeNeedsReview
+	}
 	if errors.Is(err, errHardcoverBookNotFound) {
 		return OutcomeNotFound
 	}
 	return OutcomeFailed
+}
+
+func bookLookupOutcomeReason(book models.AudiobookshelfBook, err error) string {
+	if retryableAudiobookASINLookup(book, err) {
+		return reasonRetryableHardcoverASINLookup
+	}
+	if errors.Is(err, errHardcoverLookupFailed) {
+		// Keep upstream diagnostics in the outcome's Error field and logs,
+		// separate from the operator-facing summary.
+		return reasonHardcoverLookupFailed
+	}
+	return err.Error()
+}
+
+func retryableAudiobookASINLookup(book models.AudiobookshelfBook, err error) bool {
+	if err == nil || book.ReadingFormat() != models.ReadingFormatAudiobook {
+		return false
+	}
+	if _, validASIN := audnex.CanonicalASIN(book.Media.Metadata.ASIN); !validASIN {
+		return false
+	}
+	if !errors.Is(err, errHardcoverLookupFailed) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var httpErr *hardcover.HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusRequestTimeout ||
+			httpErr.StatusCode == http.StatusTooManyRequests ||
+			(httpErr.StatusCode >= http.StatusInternalServerError && httpErr.StatusCode <= 599)
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) && networkErr.Timeout() {
+		return true
+	}
+	var operationErr *net.OpError
+	return errors.As(err, &operationErr)
 }
 
 // beginOutcomeRun starts a fresh, profile-local current-run partition. An
@@ -621,6 +698,7 @@ func (s *Service) upsertAttentionCandidateLocked(book models.AudiobookshelfBook,
 	s.ensureOutcomeStateLocked()
 	mismatchRecord := mismatch.BookMismatch{
 		BookID:                 book.ID,
+		ABSItemID:              book.ID,
 		Title:                  book.Media.Metadata.Title,
 		Subtitle:               book.Media.Metadata.Subtitle,
 		Author:                 book.Media.Metadata.AuthorName,
@@ -654,7 +732,15 @@ func (s *Service) upsertAttentionCandidateLocked(book models.AudiobookshelfBook,
 	if mismatchRecord.Reason == "" {
 		mismatchRecord.Reason = record.Error
 	}
-	if previous, exists := s.attentionCandidates[book.ID]; exists {
+	if mismatchRecord.Reason == mismatch.ReasonAudibleImportAvailable {
+		// Rebuild this source-only outcome from the current Audiobookshelf item.
+		// The outcome record omits fields such as split ISBNs, abridgement, and
+		// edition format, while rebuilding naturally drops stale Hardcover data.
+		mismatchRecord = s.audibleImportAvailableMismatch(book)
+		mismatchRecord.Timestamp = record.UpdatedAt.Unix()
+		mismatchRecord.CreatedAt = record.UpdatedAt
+	}
+	if previous, exists := s.attentionCandidates[book.ID]; exists && mismatchRecord.Reason != mismatch.ReasonAudibleImportAvailable {
 		// The deferred outcome write contains only the current Audiobookshelf
 		// fields. Start with the complete enriched record so identifiers,
 		// relationship IDs, and other metadata survive that refresh.
@@ -711,7 +797,7 @@ func (s *Service) enrichAttentionCandidate(record mismatch.BookMismatch) {
 	s.runStateMutex.Lock()
 	defer s.runStateMutex.Unlock()
 	s.ensureOutcomeStateLocked()
-	if previous, exists := s.attentionCandidates[record.BookID]; exists {
+	if previous, exists := s.attentionCandidates[record.BookID]; exists && record.Reason != mismatch.ReasonAudibleImportAvailable {
 		record = mergeMissingCandidateDetails(record, previous)
 		if record.CreatedAt.IsZero() {
 			record.CreatedAt = previous.CreatedAt
@@ -736,6 +822,31 @@ func (s *Service) enrichAttentionCandidate(record mismatch.BookMismatch) {
 
 func (s *Service) addMismatch(record mismatch.BookMismatch) {
 	s.mismatchCollector.Add(record)
+}
+
+func (s *Service) audibleImportAvailableMismatch(book models.AudiobookshelfBook) mismatch.BookMismatch {
+	isbn10, isbn13 := isbn.Split(book.Media.Metadata.ISBN)
+	coverURL := ""
+	if book.Media.CoverPath != "" {
+		coverURL = audiobookshelfCoverURL(s.config.Audiobookshelf.URL, book.ID)
+	}
+	return mismatch.BookMismatch{
+		BookID: book.ID, ABSItemID: book.ID, Title: book.Media.Metadata.Title,
+		Subtitle: book.Media.Metadata.Subtitle, Author: book.Media.Metadata.AuthorName,
+		Narrator: book.Media.Metadata.NarratorName, ASIN: book.Media.Metadata.ASIN,
+		ISBN: book.Media.Metadata.ISBN, ISBN10: isbn10, ISBN13: isbn13,
+		LibraryID: book.LibraryID, PublishedYear: book.Media.Metadata.PublishedYear,
+		DurationSeconds: int(book.Media.Duration + 0.5), CoverURL: coverURL, ImageURL: coverURL,
+		Publisher: book.Media.Metadata.Publisher, Abridged: book.Media.Metadata.Abridged,
+		EditionFormat: "Audible Audio", Reason: mismatch.ReasonAudibleImportAvailable,
+		Timestamp: time.Now().Unix(), CreatedAt: time.Now().UTC(),
+	}
+}
+
+func (s *Service) publishAudibleImportAvailableMismatch(book models.AudiobookshelfBook) {
+	record := s.audibleImportAvailableMismatch(book)
+	s.enrichAttentionCandidate(record)
+	s.addMismatch(record)
 }
 
 func (s *Service) addMismatchWithMetadata(metadata mismatch.MediaMetadata, bookID, editionID, reason string, duration float64, audiobookShelfID string, audnexRegion string) mismatch.BookMismatch {
@@ -840,6 +951,13 @@ func firstNonEmpty(value, fallback string) string {
 	return fallback
 }
 
+func normalizedSourceASIN(raw string) string {
+	if asin, valid := audnex.CanonicalASIN(raw); valid {
+		return asin
+	}
+	return strings.TrimSpace(raw)
+}
+
 // recordBookOutcomeWithMatchMethod atomically replaces the outcome for one ABS
 // item and its category count. Repeated calls adjust the old category without
 // inflating processed totals.
@@ -861,6 +979,7 @@ func (s *Service) recordBookOutcomeWithMatchMethod(book models.AudiobookshelfBoo
 		Author:       book.Media.Metadata.AuthorName,
 		ASIN:         book.Media.Metadata.ASIN,
 		ISBN:         book.Media.Metadata.ISBN,
+		SourceASIN:   normalizedSourceASIN(book.Media.Metadata.ASIN),
 		Format:       audiobookshelfDisplayFormat(book),
 		Series:       series,
 		SeriesNumber: seriesNumber,
@@ -868,6 +987,7 @@ func (s *Service) recordBookOutcomeWithMatchMethod(book models.AudiobookshelfBoo
 		MatchMethod:  matchMethod,
 		UpdatedAt:    time.Now().UTC(),
 	}
+	record.SourceISBN10, record.SourceISBN13 = isbn.Split(book.Media.Metadata.ISBN)
 	if book.Media.CoverPath != "" && strings.TrimSpace(s.config.Audiobookshelf.URL) != "" {
 		record.CoverURL = audiobookshelfCoverURL(s.config.Audiobookshelf.URL, book.ID)
 	}
@@ -890,16 +1010,18 @@ func (s *Service) recordBookOutcomeWithMatchMethod(book models.AudiobookshelfBoo
 		if record.Reason == "" {
 			record.Reason = previous.Reason
 		}
-		if record.HardcoverBookID == "" {
-			record.HardcoverBookID = previous.HardcoverBookID
-		}
-		if record.EditionID == "" {
-			record.EditionID = previous.EditionID
-		}
-		if record.MatchMethod == "" {
+		if record.MatchMethod == "" && record.Reason != mismatch.ReasonAudibleImportAvailable {
 			record.MatchMethod = previous.MatchMethod
 		}
-		mergeHardcoverCandidate(&record, &previous)
+		if record.Reason != mismatch.ReasonAudibleImportAvailable {
+			if record.HardcoverBookID == "" {
+				record.HardcoverBookID = previous.HardcoverBookID
+			}
+			if record.EditionID == "" {
+				record.EditionID = previous.EditionID
+			}
+			mergeHardcoverCandidate(&record, &previous)
+		}
 		if count := outcomeCountPointer(&s.outcomeCounts, previous.Outcome); count != nil && *count > 0 {
 			(*count)--
 		}
@@ -975,15 +1097,6 @@ func audiobookshelfDisplayFormat(book models.AudiobookshelfBook) string {
 		return "Ebook"
 	}
 	return "Audiobook"
-}
-
-// hardcoverReadingFormat returns the Hardcover reading format ("ebook" or
-// "audiobook") that editions matching the item must have.
-func hardcoverReadingFormat(book models.AudiobookshelfBook) string {
-	if book.IsEbook() {
-		return "ebook"
-	}
-	return "audiobook"
 }
 
 func audiobookshelfSeries(metadata models.AudiobookshelfMetadataStruct) (string, string) {
@@ -1157,31 +1270,12 @@ func (s *Service) logSyncSummary() {
 	s.log.Info("========================================", nil)
 }
 
-// logASINCacheStats logs ASIN cache performance statistics
-func (s *Service) logASINCacheStats() {
-	s.asinCacheMutex.RLock()
-	// Get persistent cache stats
-	total, successful, failed := s.persistentCache.Stats()
-
-	// Calculate potential API call savings
-	potentialSavings := 0
-	for _, book := range s.asinCache {
-		if book != nil {
-			potentialSavings++
-		}
-	}
-	s.asinCacheMutex.RUnlock()
-
-	s.log.Debug("ASIN Cache Performance Statistics", map[string]interface{}{
-		"total_cached_asins":  total,
-		"successful_lookups":  successful,
-		"failed_lookups":      failed,
-		"cache_hit_potential": fmt.Sprintf("Avoided up to %d duplicate API calls", potentialSavings),
-	})
+// findOrCreateUserBookID finds or creates a user book ID for the given edition ID and status.
+func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status string) (int64, error) {
+	return s.findOrCreateUserBookIDWithEdition(ctx, editionID, status, nil)
 }
 
-// findOrCreateUserBookID finds or creates a user book ID for the given edition ID and status
-func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status string) (int64, error) {
+func (s *Service) findOrCreateUserBookIDWithEdition(ctx context.Context, editionID, status string, verifiedEdition *models.Edition) (int64, error) {
 	s.log.Debug("Starting findOrCreateUserBookID", map[string]interface{}{
 		"editionID": editionID,
 		"status":    status,
@@ -1203,14 +1297,18 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 		"editionIDInt": editionIDInt,
 	})
 
-	// Get the edition details to find the book ID first
-	edition, err := s.hardcover.GetEdition(ctx, editionID)
-	if err != nil {
-		logCtx.Error("Failed to get edition details", map[string]interface{}{
-			"error":     err.Error(),
-			"editionID": editionID,
-		})
-		return 0, fmt.Errorf("failed to get edition details: %w", err)
+	// The create-and-resync path supplies the edition it just verified. Other
+	// callers retain the existing lookup behavior.
+	edition := verifiedEdition
+	if edition == nil || edition.ID != editionID {
+		edition, err = s.hardcover.GetEdition(ctx, editionID)
+		if err != nil {
+			logCtx.Error("Failed to get edition details", map[string]interface{}{
+				"error":     err.Error(),
+				"editionID": editionID,
+			})
+			return 0, fmt.Errorf("failed to get edition details: %w", err)
+		}
 	}
 	if edition == nil {
 		err := errors.New("hardcover returned no edition details")
@@ -1249,7 +1347,26 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 		})
 
 		// If the existing user_book is linked to a different edition, update it
-		existingUB, ubErr := s.hardcover.GetUserBook(ctx, strconv.FormatInt(existingUserBookID, 10))
+		var existingUB *models.HardcoverBook
+		var existingReads []hardcover.UserBookRead
+		var ubErr error
+		readsFetched := false
+		if combined, ok := s.hardcover.(hardcoverUserBookWithReadsClient); ok {
+			// The status and progress handlers need the reads next, so fetch them
+			// with the user book instead of in a second request.
+			existingUB, existingReads, ubErr = combined.GetUserBookWithReads(ctx, strconv.FormatInt(existingUserBookID, 10))
+			readsFetched = ubErr == nil
+			if ubErr != nil && ctx.Err() == nil {
+				logCtx.Debug("Combined user book and reads lookup failed, falling back to separate queries", map[string]interface{}{
+					"error": ubErr.Error(),
+				})
+				// The combined query is optional. Leave readsFetched false so the
+				// status handler fetches reads after any edition correction.
+				existingUB, ubErr = s.hardcover.GetUserBook(ctx, strconv.FormatInt(existingUserBookID, 10))
+			}
+		} else {
+			existingUB, ubErr = s.hardcover.GetUserBook(ctx, strconv.FormatInt(existingUserBookID, 10))
+		}
 		if ubErr != nil {
 			logCtx.Error("Failed to get existing user book details", map[string]interface{}{
 				"error":                ubErr.Error(),
@@ -1266,13 +1383,32 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 			})
 			if s.config.Sync.DryRun {
 				reportProcessBookEditionCorrection(ctx, OutcomeWouldSync, "would correct Hardcover user book edition", nil)
+				setOperationUserBookSnapshot(ctx, int(existingUserBookID), existingUB)
 			} else if edErr := s.hardcover.UpdateUserBookEdition(ctx, int(existingUserBookID), int(editionIDInt)); edErr != nil {
+				if s.userBookCache != nil {
+					s.userBookCache.InvalidateByUserBook(int(existingUserBookID))
+				}
 				logCtx.Warn("Failed to update user book edition", map[string]interface{}{
 					"error": edErr.Error(),
 				})
 				reportProcessBookEditionCorrection(ctx, OutcomeFailed, "failed to correct Hardcover user book edition", edErr)
+				return 0, withEditionBoundMutation(fmt.Errorf("failed to update user book edition: %w", edErr), editionID)
 			} else {
 				reportProcessBookEditionCorrection(ctx, OutcomeSynced, "corrected Hardcover user book edition", nil)
+				snapshot := *existingUB
+				applyEditionSnapshot(&snapshot, edition)
+				if s.userBookCache != nil {
+					s.userBookCache.InvalidateByUserBook(int(existingUserBookID))
+				}
+				setOperationUserBookSnapshot(ctx, int(existingUserBookID), &snapshot)
+			}
+		} else if existingUB != nil {
+			// The common status/progress path consumes this within the same item sync.
+			setOperationUserBookSnapshot(ctx, int(existingUserBookID), existingUB)
+			// The reads were read before any mutation and the edition is unchanged,
+			// so the handler can use them without asking Hardcover again.
+			if readsFetched {
+				setOperationUserBookReadsSnapshot(ctx, int(existingUserBookID), existingReads)
 			}
 		}
 
@@ -1286,7 +1422,7 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 		"editionIDInt": editionIDInt,
 	})
 
-	userBookID, err := s.hardcover.GetUserBookID(ctx, int(editionIDInt))
+	userBookID, err := s.getUserBookIDWithEdition(ctx, int(editionIDInt), edition)
 	if err != nil {
 		errMsg := fmt.Sprintf("Error checking for existing user book ID: %v", err)
 		logCtx.Error(errMsg, map[string]interface{}{
@@ -1335,37 +1471,26 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 		"target_status": status,
 	})
 
-	// Double-check if the user book exists to prevent race conditions
-	logCtx.Debug("Performing second check for existing user book ID to prevent race conditions", nil)
-
-	userBookID, err = s.hardcover.GetUserBookID(ctx, int(editionIDInt))
-	if err != nil {
-		errMsg := fmt.Sprintf("Error in second check for existing user book ID: %v", err)
-		logCtx.Error(errMsg, map[string]interface{}{
-			"error":     err,
-			"editionID": editionID,
-		})
-		return 0, fmt.Errorf("error in second check for existing user book ID: %w", err)
-	}
-
-	// If we found an existing user book ID in the second check, return it
-	if userBookID > 0 {
-		logCtx.Debug("Found existing user book ID", map[string]interface{}{
-			"editionID":    editionID,
-			"editionIDInt": editionIDInt,
-			"userBookID":   userBookID,
-		})
-		return int64(userBookID), nil
-	}
-
 	// Create a new user book with the requested creation status.
 	logCtx.Debug("Attempting to create new user book", map[string]interface{}{
 		"status":        creationStatus,
 		"target_status": status,
 	})
 
-	newUserBookID, err := s.hardcover.CreateUserBook(ctx, editionID, creationStatus)
+	newUserBookID, err := s.createUserBookWithEdition(ctx, editionID, creationStatus, edition)
 	if err != nil {
+		// An insert can persist even when its response is lost or reports a
+		// conflict. Recheck once while the request context is still usable and
+		// continue with the existing row if it is now visible.
+		if ctx.Err() == nil {
+			recoveredUserBookID, lookupErr := s.getUserBookIDWithEdition(ctx, int(editionIDInt), edition)
+			if lookupErr == nil && recoveredUserBookID > 0 {
+				logCtx.Debug("Recovered existing user book after insert failure", map[string]interface{}{
+					"userBookID": recoveredUserBookID,
+				})
+				return int64(recoveredUserBookID), nil
+			}
+		}
 		reportProcessBookUserBookCreation(ctx, OutcomeFailed, "failed to create Hardcover user book", err)
 		errMsg := fmt.Sprintf("Failed to create user book: %v", err)
 		s.log.Error(errMsg, map[string]interface{}{
@@ -1373,7 +1498,7 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 			"editionID": editionIDInt,
 			"status":    creationStatus,
 		})
-		return 0, fmt.Errorf("failed to create user book: %w", err)
+		return 0, withEditionBoundMutation(fmt.Errorf("failed to create user book: %w", err), editionID)
 	}
 
 	// Convert the new user book ID to an integer64
@@ -1395,6 +1520,33 @@ func (s *Service) findOrCreateUserBookID(ctx context.Context, editionID, status 
 	reportProcessBookUserBookCreation(ctx, OutcomeSynced, "created Hardcover user book", nil)
 
 	return userBookID64, nil
+}
+
+type hardcoverEditionSnapshotUserBookClient interface {
+	GetUserBookIDWithEdition(context.Context, int, *models.Edition) (int, error)
+	CreateUserBookWithEdition(context.Context, string, string, *models.Edition) (string, error)
+}
+
+func (s *Service) getUserBookIDWithEdition(ctx context.Context, editionID int, edition *models.Edition) (int, error) {
+	if client, ok := s.hardcover.(hardcoverEditionSnapshotUserBookClient); ok {
+		return client.GetUserBookIDWithEdition(ctx, editionID, edition)
+	}
+	return s.hardcover.GetUserBookID(ctx, editionID)
+}
+
+func (s *Service) createUserBookWithEdition(ctx context.Context, editionID, status string, edition *models.Edition) (string, error) {
+	if client, ok := s.hardcover.(hardcoverEditionSnapshotUserBookClient); ok {
+		return client.CreateUserBookWithEdition(ctx, editionID, status, edition)
+	}
+	return s.hardcover.CreateUserBook(ctx, editionID, status)
+}
+
+// applyEditionSnapshot copies only edition attributes confirmed by the target edition read.
+func applyEditionSnapshot(userBook *models.HardcoverBook, edition *models.Edition) {
+	userBook.EditionID = edition.ID
+	userBook.EditionASIN = edition.ASIN
+	userBook.EditionISBN10 = edition.ISBN10
+	userBook.EditionISBN13 = edition.ISBN13
 }
 
 // findExistingUserBookForBook checks if there's already a user book for this book (any edition)
@@ -1446,10 +1598,36 @@ func (s *Service) Sync(ctx context.Context) (err error) {
 		s.transitionRunPhase(runState, err)
 	}()
 
-	// Mismatches are collected in the run-local collector and exported below.
+	// Load state only after acquiring the sidecar lock and hold it through all
+	// per-book checkpoints and the final save. This prevents another CLI or web
+	// process from loading the same old snapshot and overwriting this run.
+	stateLock, lockErr := state.AcquireFileLock(s.statePath)
+	if lockErr != nil {
+		return fmt.Errorf("failed to acquire sync state lock: %w", lockErr)
+	}
+	// Every checkpoint and final save must use the target resolved when the
+	// lock was acquired, even if the configured symlink changes during sync.
+	configuredStatePath := s.statePath
+	s.statePath = stateLock.StatePath()
+	defer func() {
+		if closeErr := stateLock.Close(); closeErr != nil {
+			wrapped := fmt.Errorf("failed to release sync state lock: %w", closeErr)
+			if err != nil {
+				err = errors.Join(err, wrapped)
+			} else {
+				err = wrapped
+			}
+		}
+	}()
+	defer func() { s.statePath = configuredStatePath }()
 
-	// Clear ASIN cache to ensure fresh lookups for this sync run
-	s.clearASINCache()
+	loadedState, loadErr := state.LoadState(s.statePath)
+	if loadErr != nil {
+		return fmt.Errorf("failed to load state: %w", loadErr)
+	}
+	s.state = loadedState
+
+	// Mismatches are collected in the run-local collector and exported below.
 
 	// Clear user book cache to ensure fresh edition-specific lookups
 	s.hardcover.ClearUserBookCache()
@@ -1733,18 +1911,7 @@ func (s *Service) Sync(ctx context.Context) (err error) {
 		s.log.Info("[DRY-RUN] Skipping sync state save", nil)
 	}
 
-	// Log ASIN cache performance statistics
-	s.logASINCacheStats()
-
 	if !s.config.Sync.DryRun {
-		if cacheErr := s.persistentCache.Save(); cacheErr != nil {
-			s.log.Warn("Failed to save persistent ASIN cache", map[string]interface{}{
-				"error": cacheErr.Error(),
-			})
-		} else {
-			s.log.Debug("Saved persistent ASIN cache", nil)
-		}
-
 		if cacheErr := s.userBookCache.Save(); cacheErr != nil {
 			s.log.Warn("Failed to save persistent user book cache", map[string]interface{}{
 				"error": cacheErr.Error(),
@@ -2019,8 +2186,30 @@ func (s *Service) enhanceBookProgressFromUserData(book *models.AudiobookshelfBoo
 	return log
 }
 
-// processBook processes a single book and updates its status in Hardcover
+// savedAssociationHardcoverBook returns the Hardcover book and edition saved for
+// an item when its association still matches the Audiobookshelf identifiers. It
+// makes no Hardcover request and returns nil when there is no usable match.
+func (s *Service) savedAssociationHardcoverBook(book models.AudiobookshelfBook) *models.HardcoverBook {
+	if s.state == nil {
+		return nil
+	}
+	association, ok := s.state.GetAssociation(book.ID)
+	if !ok || !associationMatchesBook(association, book) || strings.TrimSpace(association.HardcoverBookID) == "" {
+		return nil
+	}
+	return &models.HardcoverBook{
+		ID:        association.HardcoverBookID,
+		EditionID: association.HardcoverEditionID,
+	}
+}
+
+// processBook processes a single book and updates its status in Hardcover.
 func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBook, userProgress *models.AudiobookshelfUserProgress) error {
+	return s.processBookWithVerifiedEdition(ctx, book, userProgress, nil)
+}
+
+func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book models.AudiobookshelfBook, userProgress *models.AudiobookshelfUserProgress, verifiedEdition *models.Edition) error {
+	ctx = withOperationUserBookSnapshots(ctx)
 	// Create a logger with book context at the start of the function
 	bookTitle := book.Media.Metadata.Title
 	authorName := ""
@@ -2045,11 +2234,19 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 	editionCorrectionState := &processBookOwnershipState{}
 	userBookCreationState := &processBookOwnershipState{}
 	var (
-		hcBook      *models.HardcoverBook
-		findErr     error
-		editionID   string
-		stateKey    string
-		matchMethod string
+		hcBook                       *models.HardcoverBook
+		findErr                      error
+		editionID                    string
+		stateKey                     string
+		matchMethod                  string
+		verifiedDurableISBNMatch     *models.HardcoverBook
+		durableISBNVerificationRun   bool
+		verifiedAudiobookISBNMatch   *models.HardcoverBook
+		audiobookISBNVerificationRun bool
+		postMatchVerificationFailed  bool
+		ownershipReconciled          bool
+		associationReused            bool
+		savedMatchMethod             string
 	)
 	setOutcome := func(outcome SyncOutcome, reason string) {
 		// A completed mutation is authoritative. Later no-op guards can run
@@ -2121,18 +2318,67 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 
 	// Every Hardcover lookup for this item, including mismatch enrichment,
 	// must resolve editions of the item's own reading format.
-	ctx = hardcover.WithReadingFormat(ctx, hardcoverReadingFormat(book))
+	ctx = hardcover.WithReadingFormat(ctx, book.ReadingFormat())
 
 	// Enhance book progress from the /api/me endpoint before any sync checks.
 	// The library items endpoint does not include per-user progress, so
 	// book.Progress.CurrentTime is always 0 unless enhanced here.
 	bookLog = s.enhanceBookProgressFromUserData(&book, userProgress, bookLog)
 
+	// Apply test book filter if configured - do this before any expensive lookups
+	if s.config.Sync.TestBookFilter != "" {
+		// Check if the book title contains the filter string (case-insensitive)
+		if !strings.Contains(strings.ToLower(bookTitle), strings.ToLower(s.config.Sync.TestBookFilter)) {
+			bookLog.Debugf("Skipping book as it doesn't match test book filter: %s", s.config.Sync.TestBookFilter)
+			bookProcessed = false // Explicitly mark as not processed when skipping due to filter
+			setOutcome(OutcomeSkipped, "book filter")
+			// Don't return here, let the deferred function handle the counter
+			return nil
+		}
+		bookLog.Debugf("Book matches test book filter, processing: %s", map[string]interface{}{
+			"filter":  s.config.Sync.TestBookFilter,
+			"dry_run": s.config.Sync.DryRun,
+		})
+	}
+
+	// Saved history belongs to a previous mutation, independent of today's ABS
+	// target. Repair it before missing-date, unread, and incremental guards.
+	hadPendingDateRestoration := s.state.HasFinishedDateRestoration(book.ID)
+	if s.config.Sync.DryRun && hadPendingDateRestoration {
+		setOutcome(OutcomeWouldSync, "would restore Hardcover finished read dates")
+	}
+	if !s.config.Sync.DryRun {
+		preservedDNF := false
+		for userBookID, dates := range s.state.GetItemFinishedDateRestorations(book.ID) {
+			id, err := strconv.ParseInt(userBookID, 10, 64)
+			if err != nil || id <= 0 {
+				return fmt.Errorf("invalid pending finished-date user book ID %q", userBookID)
+			}
+			deferred, err := s.recoverFinishedReadDates(ctx, id, dates)
+			if err != nil {
+				outcomeError = err
+				setOutcome(OutcomeFailed, "failed to restore Hardcover finished history")
+				return err
+			}
+			preservedDNF = preservedDNF || deferred
+		}
+		if preservedDNF {
+			// A pending repair for a preserved DNF user book must remain eligible
+			// for retry, but matching the current Audiobookshelf target would repeat
+			// this work on every incremental run. Recovery fetched the status without
+			// caching it, so the next attempt will observe a later DNF change.
+			bookProcessed = false
+			setOutcome(OutcomeSkipped, "preserved Hardcover DNF status during finished-date recovery")
+			return nil
+		}
+	}
+
 	// A missing completion date cannot be represented safely in Hardcover. In
 	// particular, creating a FINISHED user book makes Hardcover create a read
-	// dated today. Exclude these books before matching so no ownership, edition,
-	// mismatch, mutation, or state-checkpoint work occurs until a date is
-	// available. This is the single gate for undated finished books: nothing
+	// dated today. Exclude these books before new matching, ownership, edition,
+	// mismatch, read, or status work until a date is available. Restoring saved
+	// history from a previous mutation above intentionally precedes this guard.
+	// This is the single gate for undated finished books: nothing
 	// downstream (findBookInHardcover, processFoundBook, HandleFinishedBook)
 	// re-checks, and book.Progress is not modified after this point.
 	progress := 0.0
@@ -2154,22 +2400,6 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		return nil
 	}
 
-	// Apply test book filter if configured - do this before any expensive lookups
-	if s.config.Sync.TestBookFilter != "" {
-		// Check if the book title contains the filter string (case-insensitive)
-		if !strings.Contains(strings.ToLower(bookTitle), strings.ToLower(s.config.Sync.TestBookFilter)) {
-			bookLog.Debugf("Skipping book as it doesn't match test book filter: %s", s.config.Sync.TestBookFilter)
-			bookProcessed = false // Explicitly mark as not processed when skipping due to filter
-			setOutcome(OutcomeSkipped, "book filter")
-			// Don't return here, let the deferred function handle the counter
-			return nil
-		}
-		bookLog.Debugf("Book matches test book filter, processing: %s", map[string]interface{}{
-			"filter":  s.config.Sync.TestBookFilter,
-			"dry_run": s.config.Sync.DryRun,
-		})
-	}
-
 	// Skip books that haven't been started unless ProcessUnreadBooks is true.
 	// This must happen before any Hardcover lookup so that a broad library pass
 	// doesn't spend API capacity (or create mismatch records) on books this
@@ -2186,7 +2416,22 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 	}
 
 	// Early filtering for incremental sync - check if book needs syncing
-	if s.config.Sync.Incremental {
+	if s.config.Sync.Incremental && !hadPendingDateRestoration {
+		// Re-resolve association-free audiobooks before trusting a checkpoint.
+		// Identifier matches keep progress checkpoints so an unchanged, freshly
+		// resolved edition can skip writes at the post-match guard. A fallback
+		// must still discover a mapping or ISBN that becomes available later.
+		reResolveAudiobookIdentifiers := false
+		if s.state != nil && book.ReadingFormat() == models.ReadingFormatAudiobook {
+			if _, hasAssociation := s.state.GetAssociation(book.ID); !hasAssociation {
+				_, validASIN := audnex.CanonicalASIN(book.Media.Metadata.ASIN)
+				reResolveAudiobookIdentifiers = validASIN || len(isbnSearchCandidates(book.Media.Metadata.ISBN)) > 0
+				if !reResolveAudiobookIdentifiers {
+					s.state.InvalidateItemCheckpoints(book.ID)
+				}
+			}
+		}
+
 		// Calculate current progress and status
 		currentProgress := 0.0
 		if book.Media.Duration > 0 { // Ensure duration is not zero to avoid division by zero
@@ -2212,13 +2457,20 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 			minChangeThreshold = float64(s.config.Sync.MinChangeThreshold) / book.Media.Duration
 		}
 
-		if !s.state.NeedsSync(preliminaryStateKey, currentProgress, currentStatus, minChangeThreshold) {
+		if !reResolveAudiobookIdentifiers && !s.state.NeedsSync(preliminaryStateKey, currentProgress, currentStatus, minChangeThreshold) {
 			bookLog.Debug("Skipping book - no significant changes since last sync", map[string]interface{}{
 				"current_progress": currentProgress,
 				"current_status":   currentStatus,
 				"change_threshold": minChangeThreshold,
 			})
 			bookProcessed = false // Explicitly mark as not processed when skipping due to no changes
+			if hcBook == nil {
+				hcBook = s.savedAssociationHardcoverBook(book)
+				if hcBook != nil {
+					association, _ := s.state.GetAssociation(book.ID)
+					matchMethod = savedAssociationMatchMethod(association)
+				}
+			}
 			setOutcome(OutcomeAlreadyCurrent, "incremental state is current")
 			return nil
 		}
@@ -2230,9 +2482,56 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		})
 	}
 
+	// An audiobook below the minimum progress depends only on Audiobookshelf
+	// data, so skip it before spending Hardcover requests on a match that cannot
+	// be used, after opted-out unread audiobooks are skipped above. With unread
+	// processing enabled, matching can report attention items even when there is
+	// no want-to-read status to apply; the post-match guard skips status writes.
+	// Ebooks keep the later post-match skip because their verified match and
+	// ownership are saved even when the item is not synced. A saved match is shown
+	// when one exists.
+	if book.ReadingFormat() == models.ReadingFormatAudiobook && progress < s.config.Sync.MinimumProgress && progress > 0 {
+		bookLog.Debug("Skipping audiobook below minimum progress before Hardcover lookup", map[string]interface{}{
+			"progress":         progress,
+			"minimum_progress": s.config.Sync.MinimumProgress,
+		})
+		bookProcessed = false
+		hcBook = s.savedAssociationHardcoverBook(book)
+		setOutcome(OutcomeSkipped, "below minimum progress threshold")
+		return nil
+	}
+
 	// Find the book in Hardcover to get the edition ID
-	hcBook, findErr = s.findBookInHardcover(ctx, book)
+	var foundByASIN bool
+	if s.state != nil {
+		if association, exists := s.state.GetAssociation(book.ID); exists {
+			associationReused = associationMatchesBook(association, book)
+			savedMatchMethod = savedAssociationMatchMethod(association)
+		}
+	}
+	// ISBN/title matches are checked again before mutation. Keep a newly found
+	// ISBN out of local state until that second lookup has confirmed it.
+	var asinResult *hardcover.ASINLookupResult
+	var matchedISBN isbnCandidate
+	hcBook, findErr, foundByASIN, asinResult = s.findBookInHardcoverWithMatchSource(ctx, book, associationWriteASINOnly, &matchedISBN)
+	if findErr == nil && hcBook != nil {
+		switch {
+		case asinResult != nil:
+			matchMethod = string(asinResult.MatchKind)
+		case associationReused:
+			matchMethod = savedMatchMethod
+		case !foundByASIN && hcBook.EditionID != "":
+			matchMethod = "isbn"
+		}
+	}
 	if findErr != nil {
+		if errors.Is(findErr, errAudibleImportAvailable) {
+			setOutcome(OutcomeNeedsReview, mismatch.ReasonAudibleImportAvailable)
+			s.recordBookOutcomeWithMatchMethod(book, OutcomeNeedsReview, mismatch.ReasonAudibleImportAvailable, nil, nil, "")
+			s.publishAudibleImportAvailableMismatch(book)
+			bookProcessed = true
+			return nil
+		}
 		// Handle mismatch case (found by title/author)
 		if errors.Is(findErr, errHardcoverTitleOnly) ||
 			(hcBook != nil && errors.Is(findErr, errHardcoverLookupFailed)) {
@@ -2263,18 +2562,25 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 
 			mismatchReason := "Found by title/author only - manual verification required"
 			if errors.Is(findErr, errHardcoverLookupFailed) {
-				mismatchReason = fmt.Sprintf("Identifier lookup failed; title/author candidate requires review: %v", findErr)
+				mismatchReason = outcomeReason
 			}
+
+			// Extract ISBN10 and ISBN13 from the ISBN
+			isbn10, isbn13 := isbn.Split(book.Media.Metadata.ISBN)
 
 			// Create mismatch with both Audiobookshelf and Hardcover details
 			mismatchData := mismatch.BookMismatch{
 				BookID:          book.ID,
+				ABSItemID:       book.ID,
 				Title:           book.Media.Metadata.Title,
 				Subtitle:        book.Media.Metadata.Subtitle,
 				Author:          book.Media.Metadata.AuthorName,
 				Narrator:        book.Media.Metadata.NarratorName,
 				ASIN:            book.Media.Metadata.ASIN,
 				ISBN:            book.Media.Metadata.ISBN,
+				ISBN10:          isbn10,
+				ISBN13:          isbn13,
+				Abridged:        book.Media.Metadata.Abridged,
 				LibraryID:       book.LibraryID,
 				PublishedYear:   book.Media.Metadata.PublishedYear,
 				DurationSeconds: int(book.Media.Duration),
@@ -2283,6 +2589,11 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 				Reason:          mismatchReason,
 				Timestamp:       time.Now().Unix(),
 				CreatedAt:       time.Now(),
+			}
+			// An ebook item is exported as an ebook edition, as AddWithMetadata does;
+			// an audiobook keeps its unset formats.
+			if book.IsEbook() {
+				mismatchData.MarkEbook()
 			}
 
 			// Add Hardcover book details if available
@@ -2404,7 +2715,8 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 						Duration:      book.Media.Duration,
 						LibraryID:     book.LibraryID,
 						FolderID:      "",
-						ReadingFormat: hardcoverReadingFormat(book),
+						ReadingFormat: book.ReadingFormat(),
+						Abridged:      book.Media.Metadata.Abridged,
 					},
 					book.ID,
 					edID,
@@ -2432,10 +2744,11 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		} else {
 			outcomeError = findErr
 			lookupOutcome := classifyBookLookupOutcome(findErr)
-			setOutcome(lookupOutcome, findErr.Error())
+			reason := bookLookupOutcomeReason(book, findErr)
+			setOutcome(lookupOutcome, reason)
 			// Publish the lookup result before mismatch enrichment so status
 			// readers observe the outcome and attention candidate atomically.
-			s.recordBookOutcomeWithMatchMethod(book, lookupOutcome, findErr.Error(), findErr, hcBook, matchMethod)
+			s.recordBookOutcomeWithMatchMethod(book, lookupOutcome, reason, findErr, hcBook, matchMethod)
 			bookLog.Warn("Book lookup did not produce a usable match", map[string]interface{}{
 				"error": findErr.Error(),
 			})
@@ -2447,6 +2760,15 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		bookProcessed = true
 		if hcBook.EditionID != "" {
 			editionID = hcBook.EditionID
+		}
+		if book.ReadingFormat() == models.ReadingFormatAudiobook && matchMethod == "isbn" &&
+			!associationReused && len(isbnSearchCandidates(book.Media.Metadata.ISBN)) > 0 {
+			// Confirm fresh audiobook ISBN matches again before
+			// mutation. Keep a value snapshot to ensure the second lookup still
+			// identifies the same book and edition.
+			firstMatch := *hcBook
+			verifiedAudiobookISBNMatch = &firstMatch
+			audiobookISBNVerificationRun = true
 		}
 	}
 
@@ -2461,6 +2783,47 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		"state_key": stateKey,
 	})
 
+	// Confirm a fresh durable ISBN match before the incremental no-op guard.
+	// Save only the stable result; defer processFoundBook until the item is
+	// eligible to update reading state.
+	newEbookMatch := hcBook != nil && !foundByASIN && !associationReused && book.ReadingFormat() == models.ReadingFormatEbook
+	newAudiobookISBNMatch := hcBook != nil && matchMethod == "isbn" && !associationReused &&
+		book.ReadingFormat() == models.ReadingFormatAudiobook && strings.TrimSpace(book.Media.Metadata.ASIN) == ""
+	if newEbookMatch || newAudiobookISBNMatch {
+		durableISBNVerificationRun = true
+		firstMatch := *hcBook
+		var confirmedByASIN bool
+		var confirmedASINResult *hardcover.ASINLookupResult
+		if newAudiobookISBNMatch {
+			hcBook, findErr = s.verifyAudiobookISBNMatch(ctx, matchedISBN, &firstMatch, book.ID)
+		} else {
+			hcBook, findErr, confirmedByASIN, confirmedASINResult = s.findBookInHardcoverWithASINMatch(ctx, book, associationWriteNone)
+		}
+		if newEbookMatch && findErr == nil && hcBook != nil && (firstMatch.ID != hcBook.ID || firstMatch.EditionID != hcBook.EditionID) {
+			findErr = fmt.Errorf("%w: Hardcover match changed between lookups for ABS item %s", errHardcoverLookupFailed, book.ID)
+		}
+		if findErr != nil {
+			postMatchVerificationFailed = true
+		} else {
+			verifiedDurableISBNMatch = hcBook
+			if confirmedByASIN {
+				s.recordVerifiedASINAssociation(book, confirmedASINResult)
+			} else {
+				s.recordVerifiedISBNAssociation(book, hcBook)
+			}
+		}
+	}
+
+	// Ebook ISBN matches reconcile after their stable confirmation. Audiobook
+	// ISBN matches wait until the post-match skip guards pass, so an item that
+	// remains needs-review does not mutate Hardcover ownership.
+	if hasValidHardcoverOwnershipIDs(hcBook) && !postMatchVerificationFailed {
+		if book.ReadingFormat() == models.ReadingFormatEbook {
+			s.reconcileBookOwnership(ctx, hcBook, book)
+			ownershipReconciled = true
+		}
+	}
+
 	// Log start of processing
 	bookLog.Debug("Starting to process book", nil)
 	bookLog.Debug("Book details", map[string]interface{}{
@@ -2470,7 +2833,7 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 	})
 
 	// Check if we should skip this book based on incremental sync
-	if s.config.Sync.Incremental {
+	if s.config.Sync.Incremental && !postMatchVerificationFailed && !hadPendingDateRestoration {
 		// Calculate current progress
 		currentProgress := 0.0
 		if book.Media.Duration > 0 {
@@ -2546,7 +2909,7 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 	bookLog.Debug("Calculated book progress", nil)
 
 	// Skip books below minimum progress threshold
-	if progress < s.config.Sync.MinimumProgress && progress > 0 {
+	if !postMatchVerificationFailed && progress < s.config.Sync.MinimumProgress && progress > 0 {
 		bookLog.Debug("Progress below minimum threshold, skipping update", map[string]interface{}{
 			"progress":         progress,
 			"minimum_progress": s.config.Sync.MinimumProgress,
@@ -2556,7 +2919,7 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		return nil
 	}
 
-	if targetStatus == "" {
+	if !postMatchVerificationFailed && targetStatus == "" {
 		setOutcome(OutcomeSkipped, "no Hardcover status required for current progress")
 		return nil
 	}
@@ -2608,17 +2971,42 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		"status":      status,
 	})
 
-	// Find the book in Hardcover
-	hcBook, findErr = s.findBookInHardcover(ctx, book)
+	// Preserve the established second lookup for ISBN/title matches, which
+	// revalidates those results before mutation. An ASIN match is already
+	// confirmed by the format-scoped lookup and must not depend on a positive
+	// cache to avoid repeating the same external request.
+	if durableISBNVerificationRun {
+		if verifiedDurableISBNMatch != nil {
+			hcBook, findErr = s.processFoundBook(ctx, verifiedDurableISBNMatch, book)
+		}
+	} else if audiobookISBNVerificationRun {
+		hcBook, findErr = s.verifyAudiobookISBNMatch(ctx, matchedISBN, verifiedAudiobookISBNMatch, book.ID)
+	} else if !foundByASIN {
+		hcBook, findErr, _, _ = s.findBookInHardcoverWithASINMatch(ctx, book, associationWriteNone)
+	}
 	if findErr != nil {
+		if errors.Is(findErr, errAudibleImportAvailable) {
+			// A first ASIN response can carry a BookError with only a Hardcover
+			// book ID. If the confirming lookup then conclusively misses, discard
+			// that incomplete candidate and publish the same import opportunity as
+			// the initial lookup path without title search or Audnex enrichment.
+			hcBook = nil
+			matchMethod = ""
+			outcomeError = nil
+			setOutcome(OutcomeNeedsReview, mismatch.ReasonAudibleImportAvailable)
+			s.recordBookOutcomeWithMatchMethod(book, OutcomeNeedsReview, mismatch.ReasonAudibleImportAvailable, nil, nil, "")
+			s.publishAudibleImportAvailableMismatch(book)
+			bookProcessed = true
+			return nil
+		}
 		outcomeError = findErr
 		lookupOutcome := classifyBookLookupOutcome(findErr)
-		setOutcome(lookupOutcome, findErr.Error())
+		reason := bookLookupOutcomeReason(book, findErr)
+		setOutcome(lookupOutcome, reason)
 		// This is the second lookup after the initial match. Publish the
 		// conclusive or technical result before the synchronous mismatch
 		// enrichment below, which may wait on Audnex.
-		s.recordBookOutcomeWithMatchMethod(book, lookupOutcome, findErr.Error(), findErr, hcBook, matchMethod)
-		errMsg := "error finding book in Hardcover"
+		s.recordBookOutcomeWithMatchMethod(book, lookupOutcome, reason, findErr, hcBook, matchMethod)
 		bookLog.Error("Error finding book in Hardcover, skipping", map[string]interface{}{
 			"error": findErr,
 		})
@@ -2662,11 +3050,12 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 				Duration:      book.Media.Duration,
 				LibraryID:     book.LibraryID,
 				FolderID:      "",
-				ReadingFormat: hardcoverReadingFormat(book),
+				ReadingFormat: book.ReadingFormat(),
+				Abridged:      book.Media.Metadata.Abridged,
 			},
 			bookID,    // Use the book ID if available
 			editionID, // Use the edition ID if available
-			fmt.Sprintf("%s: %v", errMsg, findErr),
+			reason,
 			book.Media.Duration,
 			book.ID,
 			s.config.Audiobookshelf.AudnexusRegion,
@@ -2729,7 +3118,8 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 				Duration:      book.Media.Duration,
 				LibraryID:     book.LibraryID,
 				FolderID:      "",
-				ReadingFormat: hardcoverReadingFormat(book),
+				ReadingFormat: book.ReadingFormat(),
+				Abridged:      book.Media.Metadata.Abridged,
 			},
 			hcBook.ID, // Use the book ID we found
 			"",        // No edition ID
@@ -2800,7 +3190,8 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 				Duration:      book.Media.Duration,
 				LibraryID:     book.LibraryID,
 				FolderID:      "",
-				ReadingFormat: hardcoverReadingFormat(book),
+				ReadingFormat: book.ReadingFormat(),
+				Abridged:      book.Media.Metadata.Abridged,
 			},
 			bookID,    // Use the book ID if available
 			editionID, // Use the edition ID if available
@@ -2878,7 +3269,8 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 				Duration:      book.Media.Duration,
 				LibraryID:     book.LibraryID,
 				FolderID:      "",
-				ReadingFormat: hardcoverReadingFormat(book),
+				ReadingFormat: book.ReadingFormat(),
+				Abridged:      book.Media.Metadata.Abridged,
 			},
 			bookID,    // Use the book ID from BookError if available
 			editionID, // Empty since we don't have an edition ID
@@ -2896,9 +3288,16 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		"edition_id": editionID,
 	})
 
+	// Reconcile ownership for other successful match paths after the result is
+	// verified, including associations that bypass processFoundBook.
+	if !ownershipReconciled {
+		s.reconcileBookOwnership(ctx, hcBook, book)
+	}
+
 	// Find or create a user book ID for this edition with the determined status
-	userBookID, err := s.findOrCreateUserBookID(ctx, editionID, status)
+	userBookID, err := s.findOrCreateUserBookIDWithEdition(ctx, editionID, status, verifiedEdition)
 	if err != nil {
+		s.forgetConfirmedMissingEditionForError(ctx, book.ID, editionID, err)
 		outcomeError = err
 		setOutcome(OutcomeFailed, "failed to get or create user book ID")
 		bookLog.Error("Failed to get or create user book ID", map[string]interface{}{
@@ -2907,8 +3306,6 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 		})
 		return fmt.Errorf("failed to get or create user book ID: %w", err)
 	}
-
-	// Note: Ownership marking is handled in processFoundBook(). Avoid duplicating here to prevent repeated marking/logs.
 
 	// Log the book we're processing
 	editionIDStr := editionID // Keep original string for logging
@@ -2931,6 +3328,7 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 			"progress": progress,
 		})
 		if err := s.HandleFinishedBook(ctx, book, editionID, userBookID); err != nil {
+			s.forgetConfirmedMissingEditionForError(ctx, book.ID, "", err)
 			outcomeError = err
 			setOutcome(OutcomeFailed, "failed to handle finished book")
 			bookLog.Error("Failed to handle finished book", map[string]interface{}{
@@ -2950,6 +3348,7 @@ func (s *Service) processBook(ctx context.Context, book models.AudiobookshelfBoo
 
 		// Call handleInProgressBook to update the progress with the composite state key
 		if err := s.handleInProgressBook(ctx, userBookID, book, stateKey); err != nil {
+			s.forgetConfirmedMissingEditionForError(ctx, book.ID, "", err)
 			outcomeError = err
 			setOutcome(OutcomeFailed, "failed to handle in-progress book")
 			bookLog.Error("Failed to handle in-progress book", map[string]interface{}{
@@ -3096,15 +3495,20 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 	var userBook *models.HardcoverBook
 	var getUserBookErr error
 
-	if cachedUserBook, found := s.userBookCache.GetByUserBook(int(userBookID)); found {
+	pendingDates, hasPendingDates := s.state.GetFinishedDateRestoration(userBookIDStr)
+	if cachedUserBook, found := s.getUserBookSnapshot(ctx, int(userBookID)); found && !hasPendingDates {
 		userBook = cachedUserBook
 	} else {
 		userBook, getUserBookErr = s.hardcover.GetUserBook(ctx, userBookIDStr)
 		if getUserBookErr == nil && userBook != nil {
+			setOperationUserBookSnapshot(ctx, int(userBookID), userBook)
 			s.userBookCache.SetByUserBook(int(userBookID), userBook)
 		}
 	}
 	if getUserBookErr != nil {
+		if hasPendingDates && !s.config.Sync.DryRun && errors.Is(getUserBookErr, hardcover.ErrUserBookNotFound) {
+			s.discardDeletedUserBookRestoration(ctx, userBookID)
+		}
 		log.Error("Failed to get current book status", map[string]interface{}{
 			"error": getUserBookErr,
 		})
@@ -3122,6 +3526,19 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 		}
 	}
 
+	// Repair the previous mutation's history, then process the current target.
+	// In particular, a new unfinished reread must still be closed below.
+	if hasPendingDates && !s.config.Sync.DryRun {
+		preservedDNF, err := s.recoverFinishedReadDates(ctx, userBookID, pendingDates)
+		if err != nil {
+			return err
+		}
+		if preservedDNF {
+			reportProcessBookOutcome(ctx, OutcomeSkipped, "preserved Hardcover DNF status during finished-date recovery")
+			return nil
+		}
+	}
+
 	// --- STEP 1: Process reads FIRST (insert/update read record) ---
 	// Insert the read record BEFORE setting the book status to FINISHED.
 	// This prevents Hardcover from auto-creating a blank finished read row
@@ -3131,9 +3548,7 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 		"user_book_id": userBookID,
 	})
 
-	readStatuses, err := s.hardcover.GetUserBookReads(ctx, hardcover.GetUserBookReadsInput{
-		UserBookID: userBookID,
-	})
+	readStatuses, err := s.getUserBookReads(ctx, userBookID)
 
 	if err != nil {
 		reportProcessBookOutcome(ctx, OutcomeFailed, "failed to load Hardcover read statuses")
@@ -3149,25 +3564,11 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 
 	// Look for the most recent unfinished read and check for existing finished reads
 	var latestUnfinishedRead *hardcover.UserBookRead
-	var latestFinishedReadTime time.Time
 	hasFinishedRead := false
 
 	for i, read := range readStatuses {
 		if read.FinishedAt != nil && *read.FinishedAt != "" {
 			hasFinishedRead = true
-			finishedDate := *read.FinishedAt
-			if len(finishedDate) > 10 {
-				finishedDate = finishedDate[:10]
-			}
-			var finishedAt time.Time
-			if t, pe := time.Parse(time.RFC3339, finishedDate); pe == nil {
-				finishedAt = t
-			} else if t, pe := time.Parse("2006-01-02", finishedDate); pe == nil {
-				finishedAt = t
-			}
-			if finishedAt.After(latestFinishedReadTime) {
-				latestFinishedReadTime = finishedAt
-			}
 		}
 		if (read.FinishedAt == nil || *read.FinishedAt == "") && latestUnfinishedRead == nil {
 			latestUnfinishedRead = &readStatuses[i]
@@ -3177,7 +3578,6 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 	log.Debug("Finished processing read statuses", map[string]interface{}{
 		"has_unfinished_read": latestUnfinishedRead != nil,
 		"has_finished_read":   hasFinishedRead,
-		"latest_finished":     latestFinishedReadTime,
 		"book_id":             book.ID,
 		"title":               book.Media.Metadata.Title,
 	})
@@ -3187,7 +3587,9 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 	// the read lookup so an already-current finished item remains distinguishable
 	// from one that would require a mutation.
 	if s.config.Sync.DryRun {
-		if book.Progress.FinishedAt <= 0 {
+		if hasPendingDates {
+			reportProcessBookOutcome(ctx, OutcomeWouldSync, "would restore Hardcover finished read dates")
+		} else if book.Progress.FinishedAt <= 0 {
 			reportProcessBookOutcome(ctx, OutcomeSkipped, "finished read has no Audiobookshelf finished_at")
 		} else if latestUnfinishedRead == nil && hasFinishedRead && userBook != nil && userBook.BookStatusID == 3 {
 			reportProcessBookOutcome(ctx, OutcomeAlreadyCurrent, "Hardcover already has finished read and status")
@@ -3197,7 +3599,21 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 		return nil
 	}
 
+	intendedDates := make(map[int64]string)
+	for _, read := range readStatuses {
+		date, err := canonicalFinishedReadDate(read.FinishedAt)
+		if err != nil {
+			return fmt.Errorf("snapshot finished date for read %d: %w", read.ID, err)
+		}
+		intendedDates[read.ID] = date
+	}
 	needsStatusUpdate := true
+	// A FINISHED transition can overwrite the latest read's completion date.
+	// The individual read dates are restored and verified after this mutation.
+	finishedDate := ""
+	if book.Progress.FinishedAt > 0 {
+		finishedDate = time.Unix(book.Progress.FinishedAt/1000, 0).Format("2006-01-02")
+	}
 
 	if latestUnfinishedRead != nil {
 		// Close the unfinished read and mark as finished.
@@ -3210,10 +3626,8 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 			return nil
 		}
 
-		finishedAt := time.Unix(book.Progress.FinishedAt/1000, 0).Format("2006-01-02")
-
 		updateObj := map[string]interface{}{
-			"finished_at": finishedAt,
+			"finished_at": finishedDate,
 			"progress":    100.0,
 		}
 
@@ -3228,7 +3642,7 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 		} else if book.Progress.StartedAt > 0 {
 			updateObj["started_at"] = time.Unix(book.Progress.StartedAt/1000, 0).Format("2006-01-02")
 		} else {
-			updateObj["started_at"] = finishedAt
+			updateObj["started_at"] = finishedDate
 		}
 
 		if latestUnfinishedRead.EditionID != nil {
@@ -3253,9 +3667,10 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 				"error":   err.Error(),
 				"read_id": latestUnfinishedRead.ID,
 			})
-			return fmt.Errorf("error updating read status: %w", err)
+			return fmt.Errorf("error updating read status: %w", withEditionBoundMutation(err, editionID))
 		}
 
+		intendedDates[latestUnfinishedRead.ID] = finishedDate
 		log.Info("Updated existing read status to mark as finished", map[string]interface{}{
 			"read_id": latestUnfinishedRead.ID,
 		})
@@ -3271,13 +3686,11 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 			return nil
 		}
 
-		finishedAt := time.Unix(book.Progress.FinishedAt/1000, 0).Format("2006-01-02")
-
 		var startedAt string
 		if book.Progress.StartedAt > 0 {
 			startedAt = time.Unix(book.Progress.StartedAt/1000, 0).Format("2006-01-02")
 		} else {
-			startedAt = finishedAt
+			startedAt = finishedDate
 		}
 
 		var finalProgressSeconds int
@@ -3289,10 +3702,11 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 			finalProgressSeconds = 3600
 		}
 
-		_, err = s.hardcover.InsertUserBookRead(ctx, hardcover.InsertUserBookReadInput{
+		var insertedReadID int
+		insertedReadID, err = s.hardcover.InsertUserBookRead(ctx, hardcover.InsertUserBookReadInput{
 			UserBookID: userBookID,
 			DatesRead: hardcover.DatesReadInput{
-				FinishedAt:      &finishedAt,
+				FinishedAt:      &finishedDate,
 				StartedAt:       &startedAt,
 				ProgressSeconds: &finalProgressSeconds,
 			},
@@ -3303,9 +3717,13 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 			log.Error("Failed to create new read record", map[string]interface{}{
 				"error": err.Error(),
 			})
-			return fmt.Errorf("error creating new read record: %w", err)
+			return fmt.Errorf("error creating new read record: %w", withEditionBoundMutation(err, editionID))
 		}
 
+		if insertedReadID <= 0 {
+			return fmt.Errorf("created finished read returned no valid read ID")
+		}
+		intendedDates[int64(insertedReadID)] = finishedDate
 		log.Info("Successfully created new read record")
 		reportProcessBookOutcome(ctx, OutcomeSynced, "created Hardcover finished read")
 	} else {
@@ -3329,6 +3747,12 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 	// --- STEP 2: Update status to FINISHED SECOND ---
 	// Now that the read record is in place, set the book status to FINISHED.
 	if needsStatusUpdate {
+		// Persist the original history before Hardcover can overwrite it. A failed
+		// checkpoint must leave the status mutation unapplied.
+		s.state.SetFinishedDateRestoration(userBookIDStr, book.ID, intendedDates)
+		if err := s.state.Save(s.statePath); err != nil {
+			return fmt.Errorf("persist finished-date restoration intent: %w", err)
+		}
 		s.debugRequestIntent(log, "Updating book status to FINISHED", map[string]interface{}{
 			"user_book_id": userBookID,
 		})
@@ -3353,7 +3777,11 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 			s.userBookCache.InvalidateByUserBook(int(userBookID))
 			log.Info("Successfully updated book status to FINISHED", nil)
 
-			s.deleteBlankReads(ctx, userBookID, log)
+			if err := s.restoreFinishedReadDates(ctx, userBookID, intendedDates); err != nil {
+				return err
+			}
+			s.state.ClearFinishedDateRestoration(userBookIDStr)
+			s.deleteBlankReads(ctx, userBookID, log, intendedDates)
 		}
 	}
 	success = true
@@ -3361,6 +3789,154 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 		reportProcessBookOutcome(ctx, OutcomeAlreadyCurrent, "Hardcover finished status already current")
 	}
 
+	return nil
+}
+
+// recoverFinishedReadDates restores a previous mutation's history without
+// changing the user-book status. It returns true when DNF preservation deferred
+// recovery, so callers can skip the current target without losing the intent.
+func (s *Service) recoverFinishedReadDates(ctx context.Context, userBookID int64, dates map[int64]string) (bool, error) {
+	userBookIDStr := strconv.FormatInt(userBookID, 10)
+	userBook, err := s.hardcover.GetUserBook(ctx, userBookIDStr)
+	if err != nil {
+		if errors.Is(err, hardcover.ErrUserBookNotFound) {
+			s.discardDeletedUserBookRestoration(ctx, userBookID)
+			return false, nil
+		}
+		return false, fmt.Errorf("get user book for finished-date recovery: %w", err)
+	}
+	if userBook == nil {
+		return false, fmt.Errorf("cannot restore finished dates: Hardcover user book is missing")
+	}
+	if s.config.Sync.PreserveDNF && s.isBookDNF(userBook) {
+		return true, nil
+	}
+	if err := s.restoreFinishedReadDates(ctx, userBookID, dates); err != nil {
+		return false, err
+	}
+	s.state.ClearFinishedDateRestoration(userBookIDStr)
+	s.userBookCache.InvalidateByUserBook(int(userBookID))
+	setOperationUserBookSnapshot(ctx, int(userBookID), userBook)
+	reportProcessBookOutcome(ctx, OutcomeSynced, "restored Hardcover finished read dates")
+	return false, nil
+}
+
+// canonicalFinishedReadDate keeps the calendar date in the supplied timezone.
+// Empty values represent an unfinished read, including legacy persisted intents.
+func canonicalFinishedReadDate(value *string) (string, error) {
+	if value == nil || *value == "" {
+		return "", nil
+	}
+	if parsed, err := time.Parse("2006-01-02", *value); err == nil {
+		return parsed.Format("2006-01-02"), nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, *value)
+	if err != nil {
+		return "", fmt.Errorf("invalid finished_at %q: %w", *value, err)
+	}
+	return parsed.Format("2006-01-02"), nil
+}
+
+func (s *Service) discardDeletedUserBookRestoration(ctx context.Context, userBookID int64) {
+	s.hardcover.ClearUserBookCache()
+	s.state.ClearFinishedDateRestoration(strconv.FormatInt(userBookID, 10))
+	s.userBookCache.InvalidateByUserBook(int(userBookID))
+	if snapshots := operationUserBookSnapshotsFromContext(ctx); snapshots != nil {
+		snapshots.mu.Lock()
+		delete(snapshots.userBooks, int(userBookID))
+		snapshots.mu.Unlock()
+	}
+	s.log.Warn("Discarding finished-date restoration for deleted user book", map[string]interface{}{"user_book_id": userBookID})
+}
+
+// restoreFinishedReadDates repairs only the snapshotted read IDs. Hardcover's
+// aggregate last_read_date may update asynchronously; individual reads are the
+// immediate correctness boundary for checkpointing a finished synchronization.
+func (s *Service) restoreFinishedReadDates(ctx context.Context, userBookID int64, intended map[int64]string) error {
+	effective := make(map[int64]string, len(intended))
+	for id, date := range intended {
+		canonical, err := canonicalFinishedReadDate(&date)
+		if err != nil {
+			return fmt.Errorf("restore finished date for read %d: %w", id, err)
+		}
+		effective[id] = canonical
+	}
+	reads, err := s.hardcover.GetUserBookReads(ctx, hardcover.GetUserBookReadsInput{UserBookID: userBookID})
+	if err != nil {
+		return fmt.Errorf("load finished reads for restoration: %w", err)
+	}
+	byID := make(map[int64]hardcover.UserBookRead, len(reads))
+	for _, read := range reads {
+		byID[read.ID] = read
+	}
+	missing := false
+	for id := range effective {
+		if _, ok := byID[id]; !ok {
+			missing = true
+		}
+	}
+	if missing {
+		// Confirm absence in two successful unfiltered queries before discarding
+		// intent. Do not recreate history a user removed.
+		confirmed, err := s.hardcover.GetUserBookReads(ctx, hardcover.GetUserBookReadsInput{UserBookID: userBookID})
+		if err != nil {
+			return fmt.Errorf("confirm missing finished reads: %w", err)
+		}
+		initialByID := byID
+		byID = make(map[int64]hardcover.UserBookRead, len(confirmed))
+		for _, read := range confirmed {
+			byID[read.ID] = read
+		}
+		for id := range effective {
+			if _, ok := byID[id]; !ok {
+				if _, wasPresent := initialByID[id]; wasPresent {
+					return fmt.Errorf("finished read %d disappeared during deletion confirmation", id)
+				}
+				delete(effective, id)
+				s.log.Warn("Skipping deleted read during finished-date restoration", map[string]interface{}{"read_id": id, "user_book_id": userBookID})
+			}
+		}
+	}
+	wrote := false
+	for id, date := range effective {
+		read := byID[id]
+		actual, err := canonicalFinishedReadDate(read.FinishedAt)
+		if err != nil {
+			return fmt.Errorf("read finished date for read %d: %w", id, err)
+		}
+		if actual == date {
+			continue
+		}
+		var finishedAt interface{}
+		if date != "" {
+			finishedAt = date
+		}
+		if _, err := s.hardcover.UpdateUserBookRead(ctx, hardcover.UpdateUserBookReadInput{ID: id, Object: map[string]interface{}{"finished_at": finishedAt}}); err != nil {
+			return fmt.Errorf("restore finished date for read %d: %w", id, err)
+		}
+		wrote = true
+	}
+	if !wrote {
+		return nil // The successful readback already verified every surviving intent.
+	}
+	verified, err := s.hardcover.GetUserBookReads(ctx, hardcover.GetUserBookReadsInput{UserBookID: userBookID})
+	if err != nil {
+		return fmt.Errorf("verify restored finished reads: %w", err)
+	}
+	for _, read := range verified {
+		if date, ok := effective[read.ID]; ok {
+			actual, err := canonicalFinishedReadDate(read.FinishedAt)
+			if err != nil {
+				return fmt.Errorf("verify finished date for read %d: %w", read.ID, err)
+			}
+			if actual == date {
+				delete(effective, read.ID)
+			}
+		}
+	}
+	if len(effective) > 0 {
+		return fmt.Errorf("finished read dates failed verification for user book %d", userBookID)
+	}
 	return nil
 }
 
@@ -3401,7 +3977,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 	var hcBook *models.HardcoverBook
 	var err error
 
-	if cachedUserBook, found := s.userBookCache.GetByUserBook(int(userBookID)); found {
+	if cachedUserBook, found := s.getUserBookSnapshot(ctx, int(userBookID)); found {
 		log.Debug("User book found in cache", map[string]interface{}{
 			"user_book_id": userBookID,
 		})
@@ -3411,6 +3987,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 		hcBook, err = s.hardcover.GetUserBook(ctx, strconv.FormatInt(userBookID, 10))
 		if err == nil && hcBook != nil {
 			// Cache the result
+			setOperationUserBookSnapshot(ctx, int(userBookID), hcBook)
 			s.userBookCache.SetByUserBook(int(userBookID), hcBook)
 			log.Debug("User book cached", map[string]interface{}{
 				"user_book_id": userBookID,
@@ -3442,9 +4019,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 
 	// Get all reads for this user book — fetch once and reuse throughout the function
 	// to avoid multiple redundant API calls.
-	readStatuses, err := s.hardcover.GetUserBookReads(ctx, hardcover.GetUserBookReadsInput{
-		UserBookID: userBookID,
-	})
+	readStatuses, err := s.getUserBookReads(ctx, userBookID)
 	if err != nil {
 		errCtx := make(map[string]interface{}, len(logCtx)+1)
 		errCtx["error"] = err.Error()
@@ -3519,6 +4094,10 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 		if parsed, parseErr := strconv.ParseInt(hcBook.EditionID, 10, 64); parseErr == nil {
 			targetEditionID = &parsed
 		}
+	}
+	targetEditionMutationID := ""
+	if targetEditionID != nil {
+		targetEditionMutationID = strconv.FormatInt(*targetEditionID, 10)
 	}
 	var userBookEditionID *int64
 	if hcBook != nil && hcBook.EditionID != "" {
@@ -3966,7 +4545,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 						"read_id": readStatusToUpdate.ID,
 						"error":   closeErr.Error(),
 					}).Error("Failed to close stale unfinished reread")
-					return fmt.Errorf("failed to close stale unfinished reread: %w", closeErr)
+					return fmt.Errorf("failed to close stale unfinished reread: %w", withEditionBoundMutation(closeErr, targetEditionMutationID))
 				}
 
 				log.Debug("Closed stale unfinished reread, creating a new active read", map[string]interface{}{
@@ -4217,7 +4796,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				"error":   err.Error(),
 			}
 			log.With(errCtx).Error("Failed to update progress")
-			return fmt.Errorf("failed to update progress: %w", err)
+			return fmt.Errorf("failed to update progress: %w", withEditionBoundMutation(err, targetEditionMutationID))
 		}
 
 		if s.config.Sync.DryRun {
@@ -4329,7 +4908,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 		var creationHCBook *models.HardcoverBook
 		var creationErr error
 
-		if cachedUserBook, found := s.userBookCache.GetByUserBook(int(userBookID)); found {
+		if cachedUserBook, found := s.getUserBookSnapshot(ctx, int(userBookID)); found {
 			log.Debug("User book found in cache for read status creation", map[string]interface{}{
 				"user_book_id": userBookID,
 			})
@@ -4339,6 +4918,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 			creationHCBook, creationErr = s.hardcover.GetUserBook(ctx, strconv.FormatInt(userBookID, 10))
 			if creationErr == nil && creationHCBook != nil {
 				// Cache the result
+				setOperationUserBookSnapshot(ctx, int(userBookID), creationHCBook)
 				s.userBookCache.SetByUserBook(int(userBookID), creationHCBook)
 				log.Debug("User book cached for read status creation", map[string]interface{}{
 					"user_book_id": userBookID,
@@ -4419,7 +4999,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 			s.createdReadsMutex.Unlock()
 			errCtx := map[string]interface{}{"error": err.Error()}
 			log.With(errCtx).Error("Failed to create read status in Hardcover")
-			return fmt.Errorf("failed to create read status in Hardcover: %w", err)
+			return fmt.Errorf("failed to create read status in Hardcover: %w", withEditionBoundMutation(err, targetEditionMutationID))
 		}
 
 		if s.config.Sync.DryRun {
@@ -4470,8 +5050,9 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 
 // deleteBlankReads detects and deletes auto-created blank read rows that Hardcover
 // can create as a side effect of status transitions. Blank reads have no progress,
-// no progress_seconds, and no finished_at timestamp.
-func (s *Service) deleteBlankReads(ctx context.Context, userBookID int64, log *logger.Logger) {
+// no progress_seconds, and no finished_at timestamp. Optional protected IDs
+// preserve pre-existing blank history snapshotted before a FINISHED transition.
+func (s *Service) deleteBlankReads(ctx context.Context, userBookID int64, log *logger.Logger, protected ...map[int64]string) {
 	allReads, refetchErr := s.hardcover.GetUserBookReads(ctx, hardcover.GetUserBookReadsInput{
 		UserBookID: userBookID,
 	})
@@ -4481,6 +5062,11 @@ func (s *Service) deleteBlankReads(ctx context.Context, userBookID int64, log *l
 	}
 	for i := range allReads {
 		read := &allReads[i]
+		if len(protected) > 0 {
+			if _, exists := protected[0][read.ID]; exists {
+				continue
+			}
+		}
 		if read.ProgressSeconds != nil {
 			continue
 		}
@@ -4560,63 +5146,10 @@ func (s *Service) processFoundBook(ctx context.Context, hcBook *models.Hardcover
 	}
 	log := s.log.With(logCtx)
 
-	// Mark book as owned if sync_owned is enabled
-	if s.config.Sync.SyncOwned && hcBook.EditionID != "" && hcBook.EditionID != "0" {
-		editionID, err := strconv.Atoi(hcBook.EditionID)
-		if err != nil {
-			log.Warn("Invalid edition ID format for marking as owned", map[string]interface{}{
-				"edition_id": hcBook.EditionID,
-				"error":      err.Error(),
-			})
-		} else {
-			// Check if book is already marked as owned using Hardcover BOOK ID (client queries by book_id)
-			bookIDInt, err := strconv.Atoi(hcBook.ID)
-			if err != nil {
-				log.Warn("Invalid book ID format for ownership check", map[string]interface{}{
-					"book_id": hcBook.ID,
-					"error":   err.Error(),
-				})
-			} else {
-				isOwned, err := s.hardcover.CheckBookOwnership(ctx, bookIDInt)
-				if err != nil {
-					reportProcessBookOwnership(ctx, OutcomeFailed, "failed to verify Hardcover ownership", err)
-					log.Warn("Failed to check book ownership status", map[string]interface{}{
-						"book_id":    bookIDInt,
-						"edition_id": editionID,
-						"error":      err.Error(),
-					})
-				} else if !isOwned {
-					// Respect DryRun: only log what would happen
-					if s.config.Sync.DryRun {
-						reportProcessBookOwnership(ctx, OutcomeWouldSync, "would mark Hardcover edition as owned", nil)
-						log.Info("[DRY-RUN] Would mark edition as owned", map[string]interface{}{
-							"book_id":    bookIDInt,
-							"edition_id": editionID,
-						})
-					} else {
-						markErr := s.hardcover.MarkEditionAsOwned(ctx, editionID)
-						if markErr != nil {
-							reportProcessBookOwnership(ctx, OutcomeFailed, "failed to mark Hardcover edition as owned", markErr)
-							log.Warn("Failed to mark edition as owned", map[string]interface{}{
-								"edition_id": editionID,
-								"error":      markErr.Error(),
-							})
-						} else {
-							reportProcessBookOwnership(ctx, OutcomeSynced, "marked Hardcover edition as owned", nil)
-							log.Info("Successfully marked edition as owned", map[string]interface{}{
-								"book_id":    bookIDInt,
-								"edition_id": editionID,
-							})
-						}
-					}
-				} else {
-					log.Debug("Book is already marked as owned", map[string]interface{}{
-						"book_id":    bookIDInt,
-						"edition_id": editionID,
-					})
-				}
-			}
-		}
+	// processBook reconciles ownership after the final match is confirmed. Keep
+	// the existing behavior for callers that use processFoundBook directly.
+	if _, inProcessBook := ctx.Value(processBookOwnershipStateKey{}).(*processBookOwnershipState); !inProcessBook {
+		s.reconcileBookOwnership(ctx, hcBook, book)
 	}
 
 	// If we don't have an edition ID but have a book ID, try to get the first edition
@@ -4642,50 +5175,126 @@ func (s *Service) processFoundBook(ctx context.Context, hcBook *models.Hardcover
 		}
 	}
 
-	// Calculate progress
-	progress := 0.0
-	isFinished := book.Progress.IsFinished
-	finishedAt := book.Progress.FinishedAt
-	if book.Media.Duration > 0 {
-		// For finished books, use 1.0 (100%) instead of CurrentTime/Duration
-		// because Audiobookshelf sometimes reports CurrentTime as 0 for finished books
-		if isFinished {
-			progress = 1.0
-		} else {
-			progress = book.Progress.CurrentTime / book.Media.Duration
-		}
-	}
-
-	// Determine the status based on progress and isFinished flag
-	status := s.determineBookStatus(progress, isFinished, finishedAt)
-
-	// Only try to get/create user book ID if we have a valid edition ID
-	if hcBook.EditionID != "" && hcBook.EditionID != "0" {
-		userBookID, err := s.findOrCreateUserBookID(ctx, hcBook.EditionID, status)
-		if err != nil {
-			fields := map[string]interface{}{
-				"edition_id": hcBook.EditionID,
-				"error":      err.Error(),
-			}
-			log.Warn("Failed to get or create user book ID", fields)
-		} else {
-			hcBook.UserBookID = strconv.FormatInt(userBookID, 10)
-		}
-	} else {
-		log.Warn("Skipping user book ID creation: no valid edition ID available", nil)
-	}
-
+	// The user book is resolved once by processBook after the final match is
+	// verified and the skip guards have run. Resolving it here as well repeated
+	// those requests and could create a user book for an item that is then skipped.
 	log.Debug("Processed found book", map[string]interface{}{
-		"book_id":      hcBook.ID,
-		"edition_id":   hcBook.EditionID,
-		"user_book_id": hcBook.UserBookID,
-		"progress":     progress,
-		"is_finished":  isFinished,
-		"finished_at":  finishedAt,
-		"status":       status,
+		"book_id":    hcBook.ID,
+		"edition_id": hcBook.EditionID,
 	})
 
 	return hcBook, nil
+}
+
+// reconcileBookOwnership checks the user's Owned list before marking the
+// matched Hardcover edition as owned. processBook calls this once after its
+// final match is confirmed; processFoundBook also uses it for direct callers.
+func (s *Service) reconcileBookOwnership(ctx context.Context, hcBook *models.HardcoverBook, book models.AudiobookshelfBook) {
+	if !s.config.Sync.SyncOwned || hcBook == nil || hcBook.EditionID == "" || hcBook.EditionID == "0" {
+		return
+	}
+
+	log := s.log.With(map[string]interface{}{
+		"title":      book.Media.Metadata.Title,
+		"book_id":    hcBook.ID,
+		"edition_id": hcBook.EditionID,
+	})
+	editionID, err := strconv.Atoi(hcBook.EditionID)
+	if err != nil {
+		log.Warn("Invalid edition ID format for marking as owned", map[string]interface{}{
+			"edition_id": hcBook.EditionID,
+			"error":      err.Error(),
+		})
+		return
+	}
+
+	// Check ownership using Hardcover BOOK ID, matching the client's Owned-list query.
+	bookIDInt, err := strconv.Atoi(hcBook.ID)
+	if err != nil {
+		log.Warn("Invalid book ID format for ownership check", map[string]interface{}{
+			"book_id": hcBook.ID,
+			"error":   err.Error(),
+		})
+		return
+	}
+	// Ownership rarely changes, so a recent confirmation for this saved match
+	// replaces the per-sync check until the configured recheck interval expires.
+	tokenFingerprint := ownershipTokenFingerprint(s.config.Hardcover.Token)
+	recheckDays := s.config.Sync.OwnershipRecheckDays
+	recheckInterval := time.Duration(recheckDays) * 24 * time.Hour
+	if recheckDays > 0 && s.state != nil && s.state.OwnershipVerifiedSince(book.ID, hcBook.ID, hcBook.EditionID, tokenFingerprint, time.Now().Add(-recheckInterval)) {
+		log.Debug("Skipping ownership check: recently verified for this saved match", nil)
+		return
+	}
+	isOwned, err := s.hardcover.CheckBookOwnership(ctx, bookIDInt)
+	if err != nil {
+		reportProcessBookOwnership(ctx, OutcomeFailed, "failed to verify Hardcover ownership", err)
+		log.Warn("Failed to check book ownership status", map[string]interface{}{
+			"book_id":    bookIDInt,
+			"edition_id": editionID,
+			"error":      err.Error(),
+		})
+		return
+	}
+	if isOwned {
+		log.Debug("Book is already marked as owned", map[string]interface{}{
+			"book_id":    bookIDInt,
+			"edition_id": editionID,
+		})
+		s.rememberOwnershipVerified(book, hcBook)
+		return
+	}
+
+	if s.config.Sync.DryRun {
+		reportProcessBookOwnership(ctx, OutcomeWouldSync, "would mark Hardcover edition as owned", nil)
+		log.Info("[DRY-RUN] Would mark edition as owned", map[string]interface{}{
+			"book_id":    bookIDInt,
+			"edition_id": editionID,
+		})
+		return
+	}
+
+	if err := s.hardcover.MarkEditionAsOwned(ctx, editionID); err != nil {
+		reportProcessBookOwnership(ctx, OutcomeFailed, "failed to mark Hardcover edition as owned", err)
+		log.Warn("Failed to mark edition as owned", map[string]interface{}{
+			"edition_id": editionID,
+			"error":      err.Error(),
+		})
+		return
+	}
+
+	s.rememberOwnershipVerified(book, hcBook)
+	reportProcessBookOwnership(ctx, OutcomeSynced, "marked Hardcover edition as owned", nil)
+	log.Info("Successfully marked edition as owned", map[string]interface{}{
+		"book_id":    bookIDInt,
+		"edition_id": editionID,
+	})
+}
+
+// rememberOwnershipVerified saves that the matched book and edition are on the
+// Owned list. Dry runs persist nothing, and only a saved association can carry it.
+func (s *Service) rememberOwnershipVerified(book models.AudiobookshelfBook, hcBook *models.HardcoverBook) {
+	if s.state == nil || s.config.Sync.DryRun {
+		return
+	}
+	s.state.RecordOwnershipVerified(book.ID, hcBook.ID, hcBook.EditionID, ownershipTokenFingerprint(s.config.Hardcover.Token), time.Now())
+}
+
+func ownershipTokenFingerprint(token string) string {
+	if token == "" {
+		return ""
+	}
+	fingerprint := sha256.Sum256([]byte(token))
+	return fmt.Sprintf("%x", fingerprint[:])
+}
+
+func hasValidHardcoverOwnershipIDs(hcBook *models.HardcoverBook) bool {
+	if hcBook == nil {
+		return false
+	}
+	bookID, bookErr := strconv.Atoi(hcBook.ID)
+	editionID, editionErr := strconv.Atoi(hcBook.EditionID)
+	return bookErr == nil && bookID > 0 && editionErr == nil && editionID > 0
 }
 
 // calculateTitleSimilarity returns a similarity score between two titles
@@ -4933,8 +5542,11 @@ func (s *Service) findBookInHardcoverByTitleAuthor(ctx context.Context, book mod
 	})
 
 	// Attempt to enrich with full book details (especially authors) via GetBookByID
-	// This does NOT change the mismatch semantics; we still return an error below
-	if bestMatch.ID != "" {
+	// This does NOT change the mismatch semantics; we still return an error below.
+	// The search document may carry authors, cover, slug, and release date. Keep
+	// the full-book request when any required display metadata is missing or its
+	// date cannot produce the published year shown in attention records.
+	if bestMatch.ID != "" && (len(bestMatch.Authors) == 0 || bestMatch.CoverImageURL == "" || bestMatch.Slug == "" || !isUsableHardcoverReleaseDate(bestMatch.ReleaseDate)) {
 		if fullBook, err := s.hardcover.GetBookByID(ctx, bestMatch.ID); err == nil && fullBook != nil {
 			// Only overwrite or supplement fields that are safe and helpful for display
 			if len(fullBook.Authors) > 0 {
@@ -4950,7 +5562,7 @@ func (s *Service) findBookInHardcoverByTitleAuthor(ctx context.Context, book mod
 			if bestMatch.Publisher == "" && fullBook.Publisher != "" {
 				bestMatch.Publisher = fullBook.Publisher
 			}
-			if bestMatch.ReleaseDate == "" && fullBook.ReleaseDate != "" {
+			if !isUsableHardcoverReleaseDate(bestMatch.ReleaseDate) && fullBook.ReleaseDate != "" {
 				bestMatch.ReleaseDate = fullBook.ReleaseDate
 			}
 			log.Debug("Enriched title/author search result with GetBookByID", map[string]interface{}{
@@ -4967,11 +5579,269 @@ func (s *Service) findBookInHardcoverByTitleAuthor(ctx context.Context, book mod
 	return bestMatch, errHardcoverTitleOnly
 }
 
+func isUsableHardcoverReleaseDate(releaseDate string) bool {
+	_, err := time.Parse("2006-01-02", releaseDate)
+	return err == nil
+}
+
+// isbnCandidate is one identifier lookup: a normalized ISBN searched in either
+// the ISBN-13 or the ISBN-10 field of Hardcover editions.
+type isbnCandidate struct {
+	value string
+	is13  bool
+}
+
+func (c isbnCandidate) label() string {
+	if c.is13 {
+		return "ISBN-13"
+	}
+	return "ISBN-10"
+}
+
+func (s *Service) lookupBookByISBN(ctx context.Context, candidate isbnCandidate) (*models.HardcoverBook, error) {
+	if candidate.is13 {
+		return s.hardcover.SearchBookByISBN13(ctx, candidate.value)
+	}
+	return s.hardcover.SearchBookByISBN10(ctx, candidate.value)
+}
+
+// verifyAudiobookISBNMatch confirms the identifier that produced the first
+// match, preserving the original candidate for diagnostics on failure.
+func (s *Service) verifyAudiobookISBNMatch(ctx context.Context, candidate isbnCandidate, firstMatch *models.HardcoverBook, absItemID string) (*models.HardcoverBook, error) {
+	confirmed, err := s.lookupBookByISBN(ctx, candidate)
+	if err != nil {
+		return firstMatch, fmt.Errorf("%w: %s verification for ABS item %s: %w", errHardcoverLookupFailed, candidate.label(), absItemID, err)
+	}
+	if confirmed == nil {
+		return firstMatch, fmt.Errorf("%w: audiobook ISBN match disappeared between lookups for ABS item %s", errHardcoverLookupFailed, absItemID)
+	}
+	if confirmed.ID != firstMatch.ID || confirmed.EditionID != firstMatch.EditionID {
+		return firstMatch, fmt.Errorf("%w: audiobook ISBN match changed between lookups for ABS item %s", errHardcoverLookupFailed, absItemID)
+	}
+	return confirmed, nil
+}
+
+// isbnSearchCandidates lists the ISBN lookups for an Audiobookshelf ISBN value,
+// in the order they are tried: the form the item has, then its derived
+// counterpart (when the checksum is valid and one exists), each searched in its
+// own field. A value that does not parse as an ISBN keeps the historical
+// behavior of searching the normalized string in both fields. An empty result
+// means the item has no usable ISBN.
+func isbnSearchCandidates(raw string) []isbnCandidate {
+	parsed, ok := isbn.Parse(raw)
+	if !ok {
+		normalized := isbn.Normalize(raw)
+		if normalized == "" {
+			return nil
+		}
+		return []isbnCandidate{{value: normalized, is13: true}, {value: normalized}}
+	}
+	given := isbnCandidate{value: parsed.Given, is13: parsed.Is13}
+	if parsed.Counterpart == "" {
+		return []isbnCandidate{given}
+	}
+	return []isbnCandidate{given, {value: parsed.Counterpart, is13: !parsed.Is13}}
+}
+
+func associationMatchesBook(association state.Association, book models.AudiobookshelfBook) bool {
+	if association.ABSItemID != book.ID || !strings.EqualFold(strings.TrimSpace(association.ReadingFormat), book.ReadingFormat()) {
+		return false
+	}
+	asin, isbn10, isbn13 := state.SourceIdentifiers(book.Media.Metadata.ASIN, book.Media.Metadata.ISBN)
+	return strings.EqualFold(strings.TrimSpace(association.SourceASIN), strings.TrimSpace(asin)) &&
+		isbn.Normalize(association.SourceISBN10) == isbn.Normalize(isbn10) &&
+		isbn.Normalize(association.SourceISBN13) == isbn.Normalize(isbn13)
+}
+
+// savedAssociationMatchMethod describes the recorded origin without treating a
+// saved association as a fresh identifier fallback eligible for Audible import.
+func savedAssociationMatchMethod(association state.Association) string {
+	provenance := strings.ToLower(strings.TrimSpace(association.Provenance))
+	switch provenance {
+	case "isbn", string(hardcover.ASINMatchEditionASIN), string(hardcover.ASINMatchAudibleMapping):
+		return "saved_" + provenance
+	case "api_isbn", "api_edition_asin":
+		return "saved_" + strings.TrimPrefix(provenance, "api_")
+	case "audible_import_unanchored":
+		return "saved_audible_mapping"
+	}
+	if strings.HasPrefix(provenance, "api_regional_") || strings.HasPrefix(provenance, "cli_regional_") {
+		return "saved_audible_mapping"
+	}
+	for _, prefix := range []string{"api_ebook_", "api_audiobook_", "cli_ebook_", "cli_audiobook_"} {
+		if strings.HasPrefix(provenance, prefix) {
+			switch strings.TrimPrefix(provenance, prefix) {
+			case "existing", "reused", "created", "inserted":
+				submittedASIN := association.SourceASIN
+				if association.Correction != "" {
+					submittedASIN = association.Correction
+				}
+				return "saved_" + state.EditionIdentifierProvenance(association.ReadingFormat, submittedASIN)
+			}
+		}
+	}
+	return "saved_match"
+}
+
+func (s *Service) forgetConfirmedMissingEdition(ctx context.Context, itemID, editionID string) bool {
+	if s.config.Sync.DryRun || s.state == nil {
+		return false
+	}
+	association, exists := s.state.GetAssociation(itemID)
+	if !exists || association.HardcoverEditionID != editionID {
+		return false
+	}
+	_, err := s.hardcover.GetEditionUncached(ctx, editionID)
+	if !errors.Is(err, models.ErrEditionNotFound) {
+		return false
+	}
+	_, removed := s.state.RemoveAssociation(itemID)
+	if removed {
+		s.log.Warn("Removed confirmed association to a missing Hardcover edition", map[string]interface{}{
+			"book_id":    itemID,
+			"edition_id": editionID,
+		})
+	}
+	return removed
+}
+
+func (s *Service) forgetConfirmedMissingEditionForError(ctx context.Context, itemID, fallbackEditionID string, err error) {
+	if errors.Is(err, models.ErrEditionNotFound) && fallbackEditionID != "" {
+		s.forgetConfirmedMissingEdition(ctx, itemID, fallbackEditionID)
+		return
+	}
+
+	var mutationErr *editionBoundMutationError
+	if errors.As(err, &mutationErr) {
+		s.forgetConfirmedMissingEdition(ctx, itemID, mutationErr.editionID)
+	}
+}
+
+// recordVerifiedASINAssociation persists a durable association for the two
+// ASIN match kinds that are trustworthy enough to remember across syncs: an
+// audiobook's exact regional Audible book_mappings match, and an ebook's
+// exact editions.asin match. A temporary editions.asin fallback for an
+// audiobook (used only while no regional mapping exists) stays ephemeral and
+// is re-resolved on every sync, so it is deliberately excluded here.
+func (s *Service) recordVerifiedASINAssociation(book models.AudiobookshelfBook, result *hardcover.ASINLookupResult) {
+	if s.config.Sync.DryRun || result == nil || result.Book == nil {
+		return
+	}
+	format := book.ReadingFormat()
+	switch {
+	case format == models.ReadingFormatAudiobook && result.MatchKind == hardcover.ASINMatchAudibleMapping:
+		if strings.TrimSpace(result.RegionalExternalID) == "" {
+			return
+		}
+	case format == models.ReadingFormatEbook && result.MatchKind == hardcover.ASINMatchEditionASIN:
+		// Widened case: an ebook's editions.asin match is exact (no regional
+		// ambiguity like Audible mappings), so it is safe to remember.
+	default:
+		return
+	}
+	if s.state == nil || result.Book.ID == "" || result.Book.EditionID == "" {
+		return
+	}
+	asin, isbn10, isbn13 := state.SourceIdentifiers(book.Media.Metadata.ASIN, book.Media.Metadata.ISBN)
+	if strings.TrimSpace(asin) == "" {
+		return
+	}
+	association := state.Association{
+		ABSItemID:          book.ID,
+		SourceASIN:         asin,
+		SourceISBN10:       isbn10,
+		SourceISBN13:       isbn13,
+		RegionalExternalID: result.RegionalExternalID,
+		HardcoverBookID:    result.Book.ID,
+		HardcoverEditionID: result.Book.EditionID,
+		ReadingFormat:      format,
+		Provenance:         string(result.MatchKind),
+	}
+	if err := s.state.SetAssociation(association); err != nil {
+		s.log.Warn("Failed to stage verified ASIN association", map[string]interface{}{
+			"book_id": book.ID,
+			"error":   err.Error(),
+		})
+	}
+}
+
+// recordVerifiedISBNAssociation persists an exact ISBN match for ebooks and
+// audiobooks without an ASIN. Audiobooks with an ASIN remain eligible to discover
+// a regional Audible mapping on a later sync.
+func (s *Service) recordVerifiedISBNAssociation(book models.AudiobookshelfBook, hcBook *models.HardcoverBook) {
+	if s.config.Sync.DryRun || hcBook == nil {
+		return
+	}
+	format := book.ReadingFormat()
+	if format != models.ReadingFormatEbook && (format != models.ReadingFormatAudiobook || strings.TrimSpace(book.Media.Metadata.ASIN) != "") {
+		return
+	}
+	if s.state == nil || hcBook.ID == "" || hcBook.EditionID == "" {
+		return
+	}
+	asin, isbn10, isbn13 := state.SourceIdentifiers(book.Media.Metadata.ASIN, book.Media.Metadata.ISBN)
+	if strings.TrimSpace(isbn10) == "" && strings.TrimSpace(isbn13) == "" {
+		return
+	}
+	association := state.Association{
+		ABSItemID:          book.ID,
+		SourceASIN:         asin,
+		SourceISBN10:       isbn10,
+		SourceISBN13:       isbn13,
+		HardcoverBookID:    hcBook.ID,
+		HardcoverEditionID: hcBook.EditionID,
+		ReadingFormat:      book.ReadingFormat(),
+		Provenance:         "isbn",
+	}
+	if err := s.state.SetAssociation(association); err != nil {
+		s.log.Warn("Failed to stage verified ISBN association", map[string]interface{}{
+			"book_id": book.ID,
+			"error":   err.Error(),
+		})
+	}
+}
+
+func (s *Service) lookupBookByASIN(ctx context.Context, asin string) (*models.HardcoverBook, *hardcover.ASINLookupResult, error) {
+	asinContext := hardcover.WithAudnexRegion(ctx, s.config.Audiobookshelf.AudnexusRegion)
+	if lookupClient, ok := s.hardcover.(interface {
+		SearchBookByASINResult(context.Context, string) (*hardcover.ASINLookupResult, error)
+	}); ok {
+		result, err := lookupClient.SearchBookByASINResult(asinContext, asin)
+		if err != nil || result == nil {
+			return nil, result, err
+		}
+		return result.Book, result, nil
+	}
+	book, err := s.hardcover.SearchBookByASIN(asinContext, asin)
+	return book, nil, err
+}
+
 // findBookInHardcover finds a book in Hardcover by various methods
-// It first tries ASIN, then ISBN-13, then ISBN-10
-// Title/author search is only used for mismatches and should be called separately
+// It tries ASIN first, then the given ISBN form and its valid counterpart.
+// Audiobooks with a usable ASIN then try editions.asin before offering Audible
+// import. Other identifier misses fall back to title/author search.
 // Callers must carry the item's reading format on ctx via hardcover.WithReadingFormat.
 func (s *Service) findBookInHardcover(ctx context.Context, book models.AudiobookshelfBook) (*models.HardcoverBook, error) {
+	hcBook, err, _, _ := s.findBookInHardcoverWithASINMatch(ctx, book, associationWriteAll)
+	return hcBook, err
+}
+
+type associationWriteMode uint8
+
+const (
+	associationWriteAll associationWriteMode = iota
+	associationWriteASINOnly
+	associationWriteNone
+)
+
+func (s *Service) findBookInHardcoverWithASINMatch(ctx context.Context, book models.AudiobookshelfBook, writeMode associationWriteMode) (*models.HardcoverBook, error, bool, *hardcover.ASINLookupResult) {
+	return s.findBookInHardcoverWithMatchSource(ctx, book, writeMode, nil)
+}
+
+// findBookInHardcoverWithMatchSource optionally records the exact ISBN lookup
+// that found a complete match, so audiobook confirmation need not repeat ASIN
+// lookups or ISBN candidates that previously missed.
+func (s *Service) findBookInHardcoverWithMatchSource(ctx context.Context, book models.AudiobookshelfBook, writeMode associationWriteMode, matchedISBN *isbnCandidate) (*models.HardcoverBook, error, bool, *hardcover.ASINLookupResult) {
 	var lookupErr error
 	// Create a logger with book context
 	logCtx := map[string]interface{}{
@@ -4990,64 +5860,52 @@ func (s *Service) findBookInHardcover(ctx context.Context, book models.Audiobook
 
 	log := s.log.With(logCtx)
 
-	// 1. First try to find by ASIN if available
-	if book.Media.Metadata.ASIN != "" {
-		// Check ASIN cache first
-		if cachedBook, exists := s.getASINFromCache(book.Media.Metadata.ASIN); exists {
-			log.Debug("Found book in ASIN cache", map[string]interface{}{
-				"asin":       book.Media.Metadata.ASIN,
-				"book_id":    cachedBook.ID,
-				"edition_id": cachedBook.EditionID,
-			})
-
-			// Create a copy of the cached book to avoid modifying the cached version
-			hcBook := &models.HardcoverBook{
-				ID:        cachedBook.ID,
-				Title:     cachedBook.Title,
-				EditionID: cachedBook.EditionID,
-				// Copy other fields as needed
+	// A confirmed local mapping wins before external identifier discovery, but
+	// only while Audiobookshelf still reports the identifiers and format that
+	// were present when the mapping was confirmed. This remains after the
+	// incremental progress/status filter in processBook, so identifier-only
+	// edits do not force matching.
+	if s.state != nil {
+		if association, exists := s.state.GetAssociation(book.ID); exists {
+			if associationMatchesBook(association, book) {
+				return &models.HardcoverBook{
+					ID:        association.HardcoverBookID,
+					EditionID: association.HardcoverEditionID,
+				}, nil, false, nil
 			}
-
-			// Still need to get/create user book ID for this specific book
-			editionIDStr := hcBook.EditionID
-			progress := 0.0
-			isFinished := book.Progress.IsFinished
-			finishedAt := book.Progress.FinishedAt
-			if book.Media.Duration > 0 {
-				// For finished books, use 1.0 (100%) instead of CurrentTime/Duration
-				// because Audiobookshelf sometimes reports CurrentTime as 0 for finished books
-				if isFinished {
-					progress = 1.0
-				} else {
-					progress = book.Progress.CurrentTime / book.Media.Duration
-				}
+			if !s.config.Sync.DryRun {
+				// The old identifiers no longer justify this match. If the new
+				// lookup fails, leave the item retryable without restoring it.
+				s.state.RemoveAssociation(book.ID)
 			}
-
-			// Determine the status based on progress and isFinished flag
-			status := s.determineBookStatus(progress, isFinished, finishedAt)
-			userBookID, err := s.findOrCreateUserBookID(ctx, editionIDStr, status)
-			if err != nil {
-				s.log.Warn("Failed to get or create user book ID for cached edition", map[string]interface{}{
-					"edition_id": editionIDStr,
-					"error":      err.Error(),
-				})
-			} else {
-				hcBook.UserBookID = strconv.FormatInt(userBookID, 10)
-			}
-
-			s.log.Debug("Using cached book by ASIN", map[string]interface{}{
-				"book_id":      hcBook.ID,
-				"edition_id":   hcBook.EditionID,
-				"user_book_id": hcBook.UserBookID,
-			})
-
-			return hcBook, nil
+			log.Info("Discarded stale Hardcover association after Audiobookshelf identifiers changed", nil)
 		}
+	}
 
-		s.debugRequestIntent(log, fmt.Sprintf("Searching for book by ASIN: %s", book.Media.Metadata.ASIN), nil)
+	// Audiobooks prefer a regional Audible mapping, then ISBN, and use the
+	// edition ASIN only as a final identifier fallback. Ebooks keep their
+	// historical ASIN/ISBN behavior. Malformed audiobook ASINs are not searched.
+	format := book.ReadingFormat()
+	rawASIN := strings.TrimSpace(book.Media.Metadata.ASIN)
+	canonicalASIN, validASIN := audnex.CanonicalASIN(rawASIN)
+	searchASIN := rawASIN
+	if format == models.ReadingFormatAudiobook {
+		if !validASIN {
+			searchASIN = ""
+		} else {
+			searchASIN = canonicalASIN
+		}
+	}
 
-		hcBook, err := s.hardcover.SearchBookByASIN(hardcover.WithAudnexRegion(ctx, s.config.Audiobookshelf.AudnexusRegion), book.Media.Metadata.ASIN)
+	// 1. First try to find by ASIN if available
+	if asin := searchASIN; asin != "" {
+		s.debugRequestIntent(log, fmt.Sprintf("Searching for book by ASIN: %s", asin), nil)
+
+		hcBook, asinResult, err := s.lookupBookByASIN(ctx, asin)
 		if err != nil {
+			if errors.Is(err, hardcover.ErrASINLookupConflict) {
+				return nil, fmt.Errorf("conflicting Audible ASIN mappings: %w", err), false, nil
+			}
 			// Check if this is a BookError with a book ID
 			var bookErr *hardcover.BookError
 			if errors.As(err, &bookErr) && bookErr.BookID != "" {
@@ -5058,116 +5916,110 @@ func (s *Service) findBookInHardcover(ctx context.Context, book models.Audiobook
 				// Create a minimal book with just the ID
 				return &models.HardcoverBook{
 					ID: bookErr.BookID,
-				}, nil
+				}, nil, false, nil
 			}
 			lookupErr = fmt.Errorf("%w: ASIN lookup: %w", errHardcoverLookupFailed, err)
-			log.Warn(fmt.Sprintf("Search by ASIN failed, will try other methods: %v", err), nil)
+			log.Warn(fmt.Sprintf("Search by ASIN failed: %v", err), nil)
 		} else if hcBook != nil {
-			// Cache the ASIN lookup result for future use
-			s.setASINInCache(book.Media.Metadata.ASIN, hcBook)
-			log.Debug("Cached ASIN lookup result", map[string]interface{}{
-				"asin":       book.Media.Metadata.ASIN,
+			if writeMode != associationWriteNone {
+				s.recordVerifiedASINAssociation(book, asinResult)
+			}
+			// The user book is resolved once by processBook after this match is
+			// verified and the skip guards have run.
+			s.log.Debug("Found book by ASIN", map[string]interface{}{
 				"book_id":    hcBook.ID,
 				"edition_id": hcBook.EditionID,
 			})
 
-			// Get or create user book ID for this edition
-			editionIDStr := hcBook.EditionID
-			progress := 0.0
-			isFinished := book.Progress.IsFinished
-			finishedAt := book.Progress.FinishedAt
-			if book.Media.Duration > 0 {
-				// For finished books, use 1.0 (100%) instead of CurrentTime/Duration
-				// because Audiobookshelf sometimes reports CurrentTime as 0 for finished books
-				if isFinished {
-					progress = 1.0
-				} else {
-					progress = book.Progress.CurrentTime / book.Media.Duration
+			return hcBook, nil, true, asinResult
+		}
+	}
+
+	// A failed mapping lookup is not a conclusive miss. Do not hide it with a
+	// lower-priority audiobook identifier or turn it into an import opportunity.
+	if format == models.ReadingFormatAudiobook && lookupErr != nil {
+		return nil, lookupErr, false, nil
+	}
+
+	// 2. Search the given ISBN form and its valid counterpart. Audiobook ISBN
+	// matches with an ASIN remain ephemeral so a regional mapping can replace them.
+	if format == models.ReadingFormatEbook || format == models.ReadingFormatAudiobook {
+		if candidates := isbnSearchCandidates(book.Media.Metadata.ISBN); len(candidates) > 0 {
+			s.debugRequestIntent(log, fmt.Sprintf("Searching for book by ISBN: %s", book.Media.Metadata.ISBN), nil)
+
+			for _, candidate := range candidates {
+				hcBook, err := s.lookupBookByISBN(ctx, candidate)
+				if err != nil {
+					// Check if this is a BookError with a book ID
+					var bookErr *hardcover.BookError
+					if errors.As(err, &bookErr) {
+						if candidate.is13 {
+							log.Debug("Found book ID in BookError from ISBN-13 search", map[string]interface{}{
+								"book_id": bookErr.BookID,
+								"error":   bookErr.Error(),
+							})
+							// Create a minimal book with just the ID
+							return &models.HardcoverBook{
+								ID: bookErr.BookID,
+							}, bookErr, false, nil
+						}
+						if bookErr.BookID != "" {
+							log.Debug("Found book ID in BookError from ISBN-10 search", map[string]interface{}{
+								"book_id": bookErr.BookID,
+								"error":   bookErr.Error(),
+							})
+							// Create a minimal book with just the ID
+							return &models.HardcoverBook{
+								ID: bookErr.BookID,
+							}, nil, false, nil
+						}
+					}
+					if lookupErr == nil {
+						lookupErr = fmt.Errorf("%w: %s lookup: %w", errHardcoverLookupFailed, candidate.label(), err)
+					}
+					log.Warn(fmt.Sprintf("Search by %s failed, will try other identifiers or methods: %v", candidate.label(), err), nil)
+				} else if hcBook != nil {
+					if matchedISBN != nil {
+						*matchedISBN = candidate
+					}
+					if writeMode == associationWriteAll {
+						s.recordVerifiedISBNAssociation(book, hcBook)
+					}
+					if writeMode != associationWriteAll {
+						return hcBook, nil, false, nil
+					}
+					foundBook, err := s.processFoundBook(ctx, hcBook, book)
+					return foundBook, err, false, nil
 				}
 			}
 
-			// Determine the status based on progress and isFinished flag
-			status := s.determineBookStatus(progress, isFinished, finishedAt)
-			userBookID, err := s.findOrCreateUserBookID(ctx, editionIDStr, status)
-			if err != nil {
-				s.log.Warn("Failed to get or create user book ID for edition", map[string]interface{}{
-					"edition_id": editionIDStr,
-					"error":      err.Error(),
-				})
-			} else {
-				hcBook.UserBookID = strconv.FormatInt(userBookID, 10)
-			}
-
-			s.log.Debug("Found book by ASIN", map[string]interface{}{
-				"book_id":      hcBook.ID,
-				"edition_id":   hcBook.EditionID,
-				"user_book_id": hcBook.UserBookID,
+			log.Warn("Failed to find book by ISBN, will try other methods", map[string]interface{}{
+				"title":  book.Media.Metadata.Title,
+				"author": book.Media.Metadata.AuthorName,
+				"isbn":   book.Media.Metadata.ISBN,
+				"asin":   book.Media.Metadata.ASIN,
 			})
-
-			return hcBook, nil
+			// Don't return here - fall through to try title/author search.
 		}
 	}
 
-	// 2. Try to find by ISBN if available
-	if book.Media.Metadata.ISBN != "" {
-		s.debugRequestIntent(log, fmt.Sprintf("Searching for book by ISBN: %s", book.Media.Metadata.ISBN), nil)
-
-		// Try to find by ISBN-13 first
-		hcBook, err := s.hardcover.SearchBookByISBN13(ctx, book.Media.Metadata.ISBN)
-		if err != nil {
-			// Check if this is a BookError with a book ID
-			var bookErr *hardcover.BookError
-			if errors.As(err, &bookErr) {
-				log.Debug("Found book ID in BookError from ISBN-13 search", map[string]interface{}{
-					"book_id": bookErr.BookID,
-					"error":   bookErr.Error(),
-				})
-				// Create a minimal book with just the ID
-				return &models.HardcoverBook{
-					ID: bookErr.BookID,
-				}, bookErr
-			}
-			if lookupErr == nil {
-				lookupErr = fmt.Errorf("%w: ISBN-13 lookup: %w", errHardcoverLookupFailed, err)
-			}
-			log.Warn(fmt.Sprintf("Search by ISBN-13 failed, will try ISBN-10: %v", err), nil)
-		} else if hcBook != nil {
-			return s.processFoundBook(ctx, hcBook, book)
+	// 3. Only after mapping and ISBN misses may an audiobook use editions.asin.
+	// Keep the result ephemeral so a future regional mapping takes precedence.
+	if format == models.ReadingFormatAudiobook && validASIN {
+		if lookupErr != nil {
+			return nil, lookupErr, false, nil
 		}
-
-		// If ISBN-13 search failed or returned no results, try ISBN-10
-		hcBook, err = s.hardcover.SearchBookByISBN10(ctx, book.Media.Metadata.ISBN)
+		result, err := s.hardcover.SearchBookByEditionASINResult(ctx, canonicalASIN)
 		if err != nil {
-			// Check if this is a BookError with a book ID
-			var bookErr *hardcover.BookError
-			if errors.As(err, &bookErr) && bookErr.BookID != "" {
-				log.Debug("Found book ID in BookError from ISBN-10 search", map[string]interface{}{
-					"book_id": bookErr.BookID,
-					"error":   bookErr.Error(),
-				})
-				// Create a minimal book with just the ID
-				return &models.HardcoverBook{
-					ID: bookErr.BookID,
-				}, nil
-			}
-			if lookupErr == nil {
-				lookupErr = fmt.Errorf("%w: ISBN-10 lookup: %w", errHardcoverLookupFailed, err)
-			}
-			log.Warn(fmt.Sprintf("Search by ISBN-10 failed: %v", err), nil)
-		} else if hcBook != nil {
-			return s.processFoundBook(ctx, hcBook, book)
+			return nil, fmt.Errorf("%w: edition ASIN fallback: %w", errHardcoverLookupFailed, err), false, nil
 		}
-
-		log.Warn("Failed to find book by ISBN, will try other methods", map[string]interface{}{
-			"title":  book.Media.Metadata.Title,
-			"author": book.Media.Metadata.AuthorName,
-			"isbn":   book.Media.Metadata.ISBN,
-			"asin":   book.Media.Metadata.ASIN,
-		})
-		// Don't return here - fall through to try ASIN or title/author search
+		if result != nil && result.Book != nil {
+			return result.Book, nil, true, result
+		}
+		return nil, errAudibleImportAvailable, false, nil
 	}
 
-	// 3. If we get here, we couldn't find the book by ASIN or ISBN, try title/author search
+	// 4. If we get here, we couldn't find the book by ASIN or ISBN, try title/author search
 	if book.Media.Metadata.Title != "" && book.Media.Metadata.AuthorName != "" {
 		s.debugRequestIntent(log, "Trying title/author search after ASIN/ISBN search failed", map[string]interface{}{
 			"search_method": "title_author",
@@ -5187,14 +6039,14 @@ func (s *Service) findBookInHardcover(ctx context.Context, book models.Audiobook
 				// Preserve the candidate so mismatch reporting can include its
 				// Hardcover metadata while keeping it out of automatic mutation.
 				if lookupErr != nil {
-					return hcBook, lookupErr
+					return hcBook, lookupErr, false, nil
 				}
-				return hcBook, errHardcoverTitleOnly
+				return hcBook, errHardcoverTitleOnly, false, nil
 			}
 			if lookupErr != nil {
-				return nil, errors.Join(lookupErr, err)
+				return nil, errors.Join(lookupErr, err), false, nil
 			}
-			return nil, err
+			return nil, err, false, nil
 		}
 
 		// If we get here, we found a book by title/author - this is a mismatch case
@@ -5203,9 +6055,9 @@ func (s *Service) findBookInHardcover(ctx context.Context, book models.Audiobook
 			"title":   hcBook.Title,
 		})
 		if lookupErr != nil {
-			return hcBook, lookupErr
+			return hcBook, lookupErr, false, nil
 		}
-		return hcBook, errHardcoverTitleOnly
+		return hcBook, errHardcoverTitleOnly, false, nil
 	}
 
 	log.Warn("Book not found in Hardcover by any search method", map[string]interface{}{
@@ -5218,7 +6070,7 @@ func (s *Service) findBookInHardcover(ctx context.Context, book models.Audiobook
 
 	// Return a specific error that indicates this is a potential mismatch
 	if lookupErr != nil {
-		return nil, lookupErr
+		return nil, lookupErr, false, nil
 	}
-	return nil, fmt.Errorf("%w: book not found by ASIN/ISBN or title/author", errHardcoverBookNotFound)
+	return nil, fmt.Errorf("%w: book not found by ASIN/ISBN or title/author", errHardcoverBookNotFound), false, nil
 }

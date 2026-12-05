@@ -2,6 +2,7 @@ package multiuser
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,13 @@ func isProfileSyncing(service *MultiUserService, profileID string) bool {
 	defer service.syncMutex.RUnlock()
 	_, exists := service.activeSyncs[profileID]
 	return exists
+}
+
+func newTestABSClient(t testing.TB, baseURL, token string) *audiobookshelf.Client {
+	t.Helper()
+	client, err := audiobookshelf.NewClientWithNetworkTrust(baseURL, token, audiobookshelf.NetworkTrustAllowPrivate)
+	require.NoError(t, err)
+	return client
 }
 
 func TestProfileMismatchExportsRemainIsolated(t *testing.T) {
@@ -108,7 +116,7 @@ func TestGetSyncRunSnapshotUsesCurrentRunWithoutProfileHydration(t *testing.T) {
 	hcConfig := hardcover.DefaultClientConfig()
 	hcConfig.BaseURL = "http://hardcover.invalid"
 	liveService, err := syncsvc.NewServiceWithRunIdentity(
-		audiobookshelf.NewClient("http://audiobookshelf.invalid", "abs-token"),
+		newTestABSClient(t, "http://audiobookshelf.invalid", "abs-token"),
 		hardcover.NewClientWithConfig(hcConfig, "hc-token", logger.Get()),
 		cfg,
 		"",
@@ -332,7 +340,7 @@ func TestAggregateStatusMapsLiveTerminalSnapshotState(t *testing.T) {
 			hcConfig := hardcover.DefaultClientConfig()
 			hcConfig.BaseURL = "http://hardcover.invalid"
 			liveService, err := syncsvc.NewServiceWithRunIdentity(
-				audiobookshelf.NewClient(absServer.URL, "abs-token"),
+				newTestABSClient(t, absServer.URL, "abs-token"),
 				hardcover.NewClientWithConfig(hcConfig, "hc-token", logger.Get()),
 				cfg,
 				"",
@@ -541,6 +549,387 @@ func TestDryRunActiveSnapshotCheckpointDoesNotAdvanceSuccess(t *testing.T) {
 	state, err := service.repository.GetSyncState(profileID)
 	require.NoError(t, err)
 	require.Nil(t, state.LastSuccessfulAt)
+}
+
+func TestForgetEditionAssociationRemovesAssociationAndItemCheckpoints(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const profileID = "forget-association-profile"
+	const itemID = "abs-forget-item"
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Forget association", "http://audiobookshelf", "abs-token", "hc-token",
+		database.SyncConfigData{Incremental: true},
+	))
+	statePath := service.profileSpecificStatePath(profileID, "")
+	stored := statepkg.NewState()
+	stored.UpdateBookWithUserBookID(itemID, 0.35, "IN_PROGRESS", "user-book")
+	stored.SetHasProgressSeconds(itemID)
+	stored.UpdateBookWithUserBookID(itemID+":edition-45", 0.35, "IN_PROGRESS", "user-book")
+	stored.SetHasProgressSeconds(itemID + ":edition-45")
+	stored.UpdateBookWithUserBookID("unrelated-item", 0.7, "IN_PROGRESS", "other-user-book")
+	require.NoError(t, stored.SetAssociation(statepkg.Association{
+		ABSItemID: itemID, SourceASIN: "B012345678", HardcoverBookID: "book-12",
+		HardcoverEditionID: "edition-45", ReadingFormat: "audiobook", Provenance: "audible_mapping",
+	}))
+	require.NoError(t, stored.Save(statePath))
+
+	result, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.NoError(t, err)
+	require.Equal(t, itemID, result.ABSItemID)
+	require.Equal(t, &ForgetAssociationResolution{
+		HardcoverBookID: "book-12", HardcoverEditionID: "edition-45", ReadingFormat: "audiobook", Provenance: "audible_mapping",
+	}, result.PreviousResolution)
+	require.True(t, result.AssociationRemoved)
+	require.True(t, result.PersistentChangeMade)
+	require.False(t, result.DryRun)
+
+	updated, err := statepkg.LoadState(statePath)
+	require.NoError(t, err)
+	_, exists := updated.GetAssociation(itemID)
+	require.False(t, exists)
+	_, exists = updated.GetBookState(itemID)
+	require.False(t, exists, "base incremental checkpoint should be cleared")
+	_, exists = updated.GetBookState(itemID + ":edition-45")
+	require.False(t, exists, "edition-specific incremental checkpoint should be cleared")
+	_, exists = updated.GetBookState("unrelated-item")
+	require.True(t, exists, "forgetting one item should preserve unrelated checkpoints")
+
+	second, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.NoError(t, err)
+	require.Nil(t, second.PreviousResolution)
+	require.False(t, second.AssociationRemoved)
+	require.False(t, second.PersistentChangeMade)
+}
+
+func TestForgetEditionAssociationWithoutSavedMatchPreservesPendingEditionAction(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const (
+		profileID = "forget-pending-action-profile"
+		itemID    = "abs-forget-pending-item"
+		runID     = "run-pending-action"
+	)
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Forget pending action", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{},
+	))
+	pending := syncsvc.EditionActionRecord{
+		Outcome: "unconfirmed", HTTPStatus: http.StatusServiceUnavailable,
+		Error: "Hardcover has not confirmed the edition request yet",
+		Data: &syncsvc.EditionActionData{
+			AudibleIdentifier: "B012345678:uk", HardcoverBookID: "book-12", RecoveryToken: "signed-recovery-token",
+		},
+		SubmittedBody: &syncsvc.EditionActionSubmittedBody{RunID: runID, ABSItemID: itemID},
+	}
+	require.NoError(t, service.SaveEditionAction(profileID, runID, itemID, pending))
+
+	result, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.NoError(t, err)
+	require.Nil(t, result.PreviousResolution)
+	require.False(t, result.AssociationRemoved)
+	require.False(t, result.PersistentChangeMade)
+
+	action, found, err := service.GetEditionAction(profileID, runID, itemID)
+	require.NoError(t, err)
+	require.True(t, found, "forgetting an item without a saved match must not clear its unresolved create request")
+	require.Equal(t, pending.Outcome, action.Outcome)
+	require.Equal(t, pending.Error, action.Error)
+	require.Equal(t, pending.Data.RecoveryToken, action.Data.RecoveryToken)
+}
+
+func TestForgetEditionAssociationDryRunLeavesStateFileUnchanged(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const profileID = "forget-dry-run-profile"
+	const itemID = "abs-forget-dry-run-item"
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Forget dry run", "http://audiobookshelf", "abs-token", "hc-token",
+		database.SyncConfigData{DryRun: true},
+	))
+	statePath := service.profileSpecificStatePath(profileID, "")
+	stored := statepkg.NewState()
+	stored.UpdateBookWithUserBookID(itemID, 0.5, "IN_PROGRESS", "user-book")
+	require.NoError(t, stored.SetAssociation(statepkg.Association{
+		ABSItemID: itemID, HardcoverBookID: "book-1", HardcoverEditionID: "edition-1",
+		ReadingFormat: "ebook", Provenance: "isbn",
+	}))
+	require.NoError(t, stored.Save(statePath))
+	before, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+
+	result, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.NoError(t, err)
+	require.NotNil(t, result.PreviousResolution)
+	require.True(t, result.DryRun)
+	require.False(t, result.AssociationRemoved)
+	require.False(t, result.PersistentChangeMade)
+	after, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	stillStored, err := statepkg.LoadState(statePath)
+	require.NoError(t, err)
+	_, exists := stillStored.GetAssociation(itemID)
+	require.True(t, exists)
+}
+
+func TestForgetEditionAssociationDryRunDoesNotMigrateLegacyState(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const (
+		profileID = "legacy/forget-profile"
+		itemID    = "abs-legacy-forget-item"
+	)
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Legacy forget", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{DryRun: true},
+	))
+	canonicalPath := service.profileSpecificStatePath(profileID, "")
+	legacyPath := service.legacyProfileStatePath(profileID, "")
+	require.NoError(t, os.MkdirAll(filepath.Dir(legacyPath), 0755))
+	legacyState := statepkg.NewState()
+	require.NoError(t, legacyState.SetAssociation(statepkg.Association{
+		ABSItemID: itemID, HardcoverBookID: "book-legacy", HardcoverEditionID: "edition-legacy",
+		ReadingFormat: "audiobook", Provenance: "audible_mapping",
+	}))
+	require.NoError(t, legacyState.Save(legacyPath))
+
+	result, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.NoError(t, err)
+	require.NotNil(t, result.PreviousResolution)
+	require.Equal(t, "edition-legacy", result.PreviousResolution.HardcoverEditionID)
+	require.False(t, result.PersistentChangeMade)
+	_, err = os.Lstat(canonicalPath)
+	require.True(t, os.IsNotExist(err), "dry-run must not create the migrated canonical file")
+	_, err = os.Lstat(legacyPath)
+	require.NoError(t, err, "dry-run must not rename the legacy file")
+	_, err = os.Lstat(legacyPath + ".migrated")
+	require.True(t, os.IsNotExist(err), "dry-run must not create a legacy migration backup")
+}
+
+func TestForgetEditionAssociationSerializesWithLegacyStateMigration(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const (
+		profileID = "legacy/concurrent-forget-profile"
+		itemID    = "abs-concurrent-forget-item"
+	)
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Concurrent legacy forget", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{},
+	))
+	legacyPath := service.legacyProfileStatePath(profileID, "")
+	canonicalPath := service.profileSpecificStatePath(profileID, "")
+	require.NoError(t, os.MkdirAll(filepath.Dir(legacyPath), 0755))
+	legacy := statepkg.NewState()
+	legacy.UpdateBookWithUserBookID(itemID, 0.42, "IN_PROGRESS", "user-book")
+	legacy.SetHasProgressSeconds(itemID)
+	legacy.UpdateBookWithUserBookID(itemID+":edition-9", 0.42, "IN_PROGRESS", "user-book")
+	require.NoError(t, legacy.SetAssociation(statepkg.Association{
+		ABSItemID: itemID, HardcoverBookID: "book-9", HardcoverEditionID: "edition-9",
+		ReadingFormat: "audiobook", Provenance: "audible_mapping",
+	}))
+	require.NoError(t, legacy.Save(legacyPath))
+
+	entered := make(chan struct{})
+	releaseMigration := make(chan struct{})
+	migrationDone := make(chan error, 1)
+	go func() {
+		migrationDone <- service.withProfileStateFileLock(profileID, "", func(lockedStatePath string) error {
+			close(entered)
+			<-releaseMigration
+			return service.migrateLegacyProfileStatePath(profileID, "", lockedStatePath)
+		})
+	}()
+	<-entered // Migration owns the same canonical sidecar lock used by forget.
+
+	_, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.ErrorIs(t, err, ErrProfileStateBusy)
+	legacyBefore, err := os.ReadFile(legacyPath)
+	require.NoError(t, err)
+	_, err = os.Lstat(canonicalPath)
+	require.True(t, os.IsNotExist(err), "a rejected forget must not create canonical state")
+
+	close(releaseMigration)
+	require.NoError(t, <-migrationDone)
+	result, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.NoError(t, err)
+	require.True(t, result.AssociationRemoved)
+	require.Equal(t, "edition-9", result.PreviousResolution.HardcoverEditionID)
+
+	updated, err := statepkg.LoadState(canonicalPath)
+	require.NoError(t, err)
+	_, exists := updated.GetAssociation(itemID)
+	require.False(t, exists, "the later sync load must observe the forget instead of a stale migration snapshot")
+	_, exists = updated.GetBookState(itemID)
+	require.False(t, exists)
+	_, exists = updated.GetBookState(itemID + ":edition-9")
+	require.False(t, exists)
+	_, err = os.Lstat(legacyPath + ".migrated")
+	require.NoError(t, err)
+	legacyAfter, err := os.ReadFile(legacyPath + ".migrated")
+	require.NoError(t, err)
+	require.Equal(t, legacyBefore, legacyAfter, "migration backup should retain the pre-forget source snapshot")
+}
+
+func TestUpdateProfileConfigSerializesWithForgetEditionAssociation(t *testing.T) {
+	service, db := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const (
+		profileID = "forget-config-serialization-profile"
+		itemID    = "abs-forget-config-serialization-item"
+		oldFile   = "old-state.json"
+		newFile   = "new-state.json"
+	)
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Forget config serialization", "http://audiobookshelf", "abs-token", "hc-token",
+		database.SyncConfigData{StateFile: oldFile},
+	))
+	writeAssociation := func(configuredPath, editionID string) string {
+		path := service.profileSpecificStatePath(profileID, configuredPath)
+		state := statepkg.NewState()
+		require.NoError(t, state.SetAssociation(statepkg.Association{
+			ABSItemID: itemID, HardcoverBookID: "book-" + editionID, HardcoverEditionID: editionID,
+			ReadingFormat: "audiobook", Provenance: "audible_mapping",
+		}))
+		require.NoError(t, state.Save(path))
+		return path
+	}
+	oldStatePath := writeAssociation(oldFile, "old-edition")
+	newStatePath := writeAssociation(newFile, "new-edition")
+
+	updateReadEntered := make(chan struct{})
+	releaseUpdateRead := make(chan struct{})
+	var releaseUpdateOnce sync.Once
+	releaseUpdate := func() { releaseUpdateOnce.Do(func() { close(releaseUpdateRead) }) }
+	const updateReadCallback = "multiuser_test_block_profile_config_read_for_forget"
+	var updateReadOnce sync.Once
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(updateReadCallback, func(tx *gorm.DB) {
+		if tx.Statement.Schema == nil || tx.Statement.Schema.Name != "SyncProfileConfig" {
+			return
+		}
+		updateReadOnce.Do(func() {
+			close(updateReadEntered)
+			<-releaseUpdateRead
+		})
+	}))
+	t.Cleanup(func() {
+		releaseUpdate()
+		require.NoError(t, db.Callback().Query().Remove(updateReadCallback))
+	})
+
+	forgetReadEntered := make(chan struct{})
+	var forgetReadOnce sync.Once
+	const forgetReadCallback = "multiuser_test_observe_forget_profile_read"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(forgetReadCallback, func(tx *gorm.DB) {
+		if tx.Statement.Schema != nil && tx.Statement.Schema.Name == "SyncProfile" {
+			forgetReadOnce.Do(func() { close(forgetReadEntered) })
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove(forgetReadCallback)) })
+
+	updateDone := make(chan error, 1)
+	go func() {
+		updateDone <- service.UpdateProfileConfig(profileID, "http://audiobookshelf", "", "", database.SyncConfigData{StateFile: newFile})
+	}()
+	select {
+	case <-updateReadEntered: // The update owns its profile gate while paused in the repository read.
+	case <-time.After(5 * time.Second):
+		releaseUpdate()
+		t.Fatal("profile configuration update did not reach its repository read")
+	}
+
+	forgetDone := make(chan struct {
+		result *ForgetAssociationResult
+		err    error
+	}, 1)
+	forgetStarted := make(chan struct{})
+	go func() {
+		close(forgetStarted)
+		result, err := service.ForgetEditionAssociation(profileID, itemID)
+		forgetDone <- struct {
+			result *ForgetAssociationResult
+			err    error
+		}{result: result, err: err}
+	}()
+	<-forgetStarted
+	select {
+	case <-forgetReadEntered:
+		releaseUpdate()
+		t.Fatal("forget read the profile before the config update completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	releaseUpdate()
+	require.NoError(t, <-updateDone)
+	<-forgetReadEntered
+	forgot := <-forgetDone
+	require.NoError(t, forgot.err)
+	require.True(t, forgot.result.AssociationRemoved)
+	require.Equal(t, "new-edition", forgot.result.PreviousResolution.HardcoverEditionID)
+
+	oldState, err := statepkg.LoadState(oldStatePath)
+	require.NoError(t, err)
+	_, exists := oldState.GetAssociation(itemID)
+	require.True(t, exists, "the update completed first, so forget should leave the old configured state file untouched")
+	newState, err := statepkg.LoadState(newStatePath)
+	require.NoError(t, err)
+	_, exists = newState.GetAssociation(itemID)
+	require.False(t, exists, "forget should clear the association from the newly configured state file")
+}
+
+func TestForgetEditionAssociationRejectsActiveSyncAndExternalStateLock(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const profileID = "forget-busy-profile"
+	const itemID = "abs-forget-busy-item"
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Forget busy", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{},
+	))
+	statePath := service.profileSpecificStatePath(profileID, "")
+	stored := statepkg.NewState()
+	require.NoError(t, stored.SetAssociation(statepkg.Association{
+		ABSItemID: itemID, HardcoverBookID: "book-1", HardcoverEditionID: "edition-1",
+		ReadingFormat: "ebook", Provenance: "isbn",
+	}))
+	require.NoError(t, stored.Save(statePath))
+	before, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+
+	installAcceptedTestRun(t, service, profileID, "forget-active-run", false)
+	_, err = service.ForgetEditionAssociation(profileID, itemID)
+	require.ErrorIs(t, err, ErrSyncAlreadyActive)
+	service.syncMutex.Lock()
+	delete(service.activeSyncs, profileID)
+	delete(service.activeRuns, profileID)
+	service.syncMutex.Unlock()
+
+	fileLock, err := statepkg.AcquireFileLock(statePath)
+	require.NoError(t, err)
+	_, err = service.ForgetEditionAssociation(profileID, itemID)
+	require.ErrorIs(t, err, ErrProfileStateBusy)
+	require.NoError(t, fileLock.Close())
+
+	after, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "busy requests must leave persisted state unchanged")
+}
+
+func TestForgetEditionAssociationReturnsStorageErrorWithoutClaimingRemoval(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	const profileID = "forget-storage-error-profile"
+	const itemID = "abs-forget-storage-error-item"
+	require.NoError(t, service.repository.CreateProfile(
+		profileID, "Forget storage error", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{},
+	))
+	statePath := service.profileSpecificStatePath(profileID, "")
+	require.NoError(t, os.MkdirAll(filepath.Dir(statePath), 0755))
+	const invalidState = `{"version":"unsupported"}`
+	require.NoError(t, os.WriteFile(statePath, []byte(invalidState), 0600))
+
+	result, err := service.ForgetEditionAssociation(profileID, itemID)
+	require.Error(t, err)
+	require.Nil(t, result)
+	after, readErr := os.ReadFile(statePath)
+	require.NoError(t, readErr)
+	require.Equal(t, invalidState, string(after))
 }
 
 func acceptedTerminalStatus(profileID string, run activeSyncRun, phase string) *SyncProfileStatus {
@@ -937,7 +1326,7 @@ func TestCancelSyncRejectsTerminalServiceSnapshots(t *testing.T) {
 			hcConfig := hardcover.DefaultClientConfig()
 			hcConfig.BaseURL = "http://hardcover.invalid"
 			liveService, err := syncsvc.NewServiceWithRunIdentity(
-				audiobookshelf.NewClient(absServer.URL, "abs-token"),
+				newTestABSClient(t, absServer.URL, "abs-token"),
 				hardcover.NewClientWithConfig(hcConfig, "hc-token", logger.Get()),
 				cfg, "run-terminal-race", time.Now().UTC(),
 			)
@@ -982,7 +1371,7 @@ func TestPublishFinalStatusRejectsReplacedRunBeforeDurableSuccess(t *testing.T) 
 	profileID := "profile-a"
 	require.NoError(t, service.repository.CreateProfile(profileID, "Profile A", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{}))
 	oldRun := installAcceptedTestRun(t, service, profileID, "run-old", false)
-	newRun := installAcceptedTestRun(t, service, profileID, "run-new", false)
+	installAcceptedTestRun(t, service, profileID, "run-new", false)
 
 	require.False(t, service.publishFinalStatus(profileID, oldRun.generation, acceptedTerminalStatus(profileID, oldRun, string(syncsvc.RunPhaseCompleted))))
 	oldReport, err := service.repository.GetSyncRunReport(profileID, oldRun.runID)
@@ -991,7 +1380,6 @@ func TestPublishFinalStatusRejectsReplacedRunBeforeDurableSuccess(t *testing.T) 
 	state, err := service.repository.GetSyncState(profileID)
 	require.NoError(t, err)
 	require.Nil(t, state.LastSuccessfulAt)
-	require.Equal(t, newRun.runID, service.latestRuns[profileID].runID)
 }
 
 func TestDryRunTerminalStatusKeepsAttemptWithoutSuccess(t *testing.T) {
@@ -1303,7 +1691,7 @@ func TestBlockedProfilePersistenceDoesNotBlockOtherProfileStatus(t *testing.T) {
 		t.Fatal("profile B progress update blocked behind profile A persistence")
 	}
 	statusDone := make(chan *SyncProfileStatus, 1)
-	go func() { statusDone <- profileStatusForTest(t, service, "profile-b") }()
+	go func() { statusDone <- cachedProfileStatusForTest(service, "profile-b") }()
 	select {
 	case status := <-statusDone:
 		require.NotNil(t, status)
@@ -1354,6 +1742,173 @@ func TestCreateProfileValidatesComposedStateFilenameLength(t *testing.T) {
 			require.NotNil(t, profile)
 		})
 	}
+}
+
+func TestCreateProfileAtMaximumStateFilenameCanAcquireLock(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Paths.DataDir = t.TempDir()
+	profileID := strings.Repeat("d", 244)
+
+	require.NoError(t, service.CreateProfile(
+		profileID,
+		"Profile",
+		"http://audiobookshelf",
+		"abs-token",
+		"hc-token",
+		database.SyncConfigData{},
+	))
+	profile, err := service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+
+	statePath := service.profileSpecificStatePath(profileID, profile.SyncConfig.StateFile)
+	require.Len(t, []byte(filepath.Base(statePath)), maxStateFileComponentBytes)
+	fileLock, err := statepkg.AcquireFileLock(statePath)
+	require.NoError(t, err)
+	require.NoError(t, fileLock.Close())
+}
+
+func TestProfileAudnexusRegionNormalizationAndPersistence(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	const profileID = "audnexus-region-profile"
+
+	require.NoError(t, service.CreateProfile(
+		profileID,
+		"Profile",
+		"http://audiobookshelf",
+		"abs-token",
+		"hc-token",
+		database.SyncConfigData{
+			Incremental:        true,
+			SyncWantToRead:     true,
+			ProcessUnreadBooks: true,
+			SyncOwned:          true,
+			IncludeEbooks:      true,
+			DryRun:             true,
+			AudnexusRegion:     " JP ",
+		},
+	))
+	profile, err := service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.Equal(t, "jp", profile.SyncConfig.AudnexusRegion)
+
+	var clearRegionRequest struct {
+		SyncConfig database.SyncConfigData `json:"sync_config"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_config":{"audnexus_region":""}}`), &clearRegionRequest))
+	require.False(t, clearRegionRequest.SyncConfig.IsEmpty(), "an explicitly empty region is an update")
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		clearRegionRequest.SyncConfig,
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.Empty(t, profile.SyncConfig.AudnexusRegion)
+	require.True(t, profile.SyncConfig.Incremental)
+	require.True(t, profile.SyncConfig.SyncWantToRead)
+	require.True(t, profile.SyncConfig.ProcessUnreadBooks)
+	require.True(t, profile.SyncConfig.SyncOwned)
+	require.True(t, profile.SyncConfig.IncludeEbooks)
+	require.True(t, profile.SyncConfig.DryRun)
+	profileConfig := service.createProfileSpecificConfig(profile)
+	require.Empty(t, profileConfig.Audiobookshelf.AudnexusRegion, "runtime should use the default US preference")
+
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		database.SyncConfigData{AudnexusRegion: "mx"},
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.Equal(t, "us", profile.SyncConfig.AudnexusRegion)
+
+	// Existing stored values also pass through the same validation at runtime.
+	legacyProfile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "legacy-region-profile"},
+		SyncConfig: database.SyncConfigData{AudnexusRegion: "ES"},
+	}
+	profileConfig = service.createProfileSpecificConfig(legacyProfile)
+	require.Equal(t, "es", profileConfig.Audiobookshelf.AudnexusRegion)
+	legacyProfile.SyncConfig.AudnexusRegion = "mx"
+	profileConfig = service.createProfileSpecificConfig(legacyProfile)
+	require.Equal(t, "us", profileConfig.Audiobookshelf.AudnexusRegion)
+}
+
+func TestProfileConfigAudnexusRegionFallsBackToGlobalConfig(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Audiobookshelf.AudnexusRegion = "fr"
+
+	profile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "fallback-region-profile"},
+		SyncConfig: database.SyncConfigData{},
+	}
+	profileConfig := service.createProfileSpecificConfig(profile)
+	require.Equal(t, "fr", profileConfig.Audiobookshelf.AudnexusRegion,
+		"an empty profile region should fall back to the legacy global setting")
+
+	profile.SyncConfig.AudnexusRegion = "ca"
+	profileConfig = service.createProfileSpecificConfig(profile)
+	require.Equal(t, "ca", profileConfig.Audiobookshelf.AudnexusRegion,
+		"a profile's own region preference should win over the global fallback")
+}
+
+func TestProfileOwnershipRecheckDaysDefaultZeroAndValidation(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	const legacyID = "ownership-recheck-legacy"
+	require.NoError(t, service.CreateProfile(
+		legacyID, "Legacy", "http://audiobookshelf", "abs-token", "hc-token", database.SyncConfigData{},
+	))
+	legacy, err := service.GetProfile(legacyID)
+	require.NoError(t, err)
+	require.NotNil(t, legacy)
+	require.Nil(t, legacy.SyncConfig.OwnershipRecheckDays, "legacy profiles keep the field omitted")
+	require.Equal(t, config.DefaultOwnershipRecheckDays,
+		service.createProfileSpecificConfig(legacy).Sync.OwnershipRecheckDays)
+
+	var explicitZeroRequest struct {
+		SyncConfig database.SyncConfigData `json:"sync_config"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_config":{"ownership_recheck_days":0}}`), &explicitZeroRequest))
+	require.NoError(t, service.UpdateProfileConfig(
+		legacyID, legacy.AudiobookshelfURL, legacy.AudiobookshelfToken, legacy.HardcoverToken,
+		explicitZeroRequest.SyncConfig,
+	))
+	legacy, err = service.GetProfile(legacyID)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.SyncConfig.OwnershipRecheckDays)
+	require.Equal(t, 0, *legacy.SyncConfig.OwnershipRecheckDays)
+	require.Zero(t, service.createProfileSpecificConfig(legacy).Sync.OwnershipRecheckDays)
+
+	// Omitting this option on a later partial update preserves the explicit zero.
+	require.NoError(t, service.UpdateProfileConfig(
+		legacyID, legacy.AudiobookshelfURL, legacy.AudiobookshelfToken, legacy.HardcoverToken,
+		database.SyncConfigData{},
+	))
+	legacy, err = service.GetProfile(legacyID)
+	require.NoError(t, err)
+	require.NotNil(t, legacy.SyncConfig.OwnershipRecheckDays)
+	require.Zero(t, *legacy.SyncConfig.OwnershipRecheckDays)
+
+	invalidDays := config.MaxOwnershipRecheckDays + 1
+	const invalidID = "ownership-recheck-invalid"
+	require.NoError(t, service.CreateProfile(
+		invalidID, "Invalid", "http://audiobookshelf", "abs-token", "hc-token",
+		database.SyncConfigData{OwnershipRecheckDays: &invalidDays},
+	))
+	invalid, err := service.GetProfile(invalidID)
+	require.NoError(t, err)
+	require.NotNil(t, invalid.SyncConfig.OwnershipRecheckDays)
+	require.Equal(t, config.DefaultOwnershipRecheckDays, *invalid.SyncConfig.OwnershipRecheckDays)
+	require.Equal(t, config.DefaultOwnershipRecheckDays,
+		service.createProfileSpecificConfig(invalid).Sync.OwnershipRecheckDays)
 }
 
 func TestStartSyncRejectsStoredStateFileWithOverlongComponent(t *testing.T) {
@@ -1729,7 +2284,7 @@ func TestMigratesLegacyRawProfileStatePath(t *testing.T) {
 			legacyState.UpdateBook("preserved-book", 0.5, "IN_PROGRESS")
 			require.NoError(t, legacyState.Save(legacyPath))
 
-			require.NoError(t, service.migrateLegacyProfileStatePath(profileID, configuredPath))
+			require.NoError(t, service.migrateLegacyProfileStatePath(profileID, configuredPath, canonicalPath))
 
 			migrated, err := statepkg.LoadState(canonicalPath)
 			require.NoError(t, err)
@@ -1756,7 +2311,7 @@ func TestLegacyProfileStateMigrationSkipsUnsafeOrIneligibleCandidates(t *testing
 
 		attackerID := "foo/../sync_state.victim"
 		attackerCanonicalPath := service.profileSpecificStatePath(attackerID, "state.json")
-		require.NoError(t, service.migrateLegacyProfileStatePath(attackerID, "state.json"))
+		require.NoError(t, service.migrateLegacyProfileStatePath(attackerID, "state.json", attackerCanonicalPath))
 
 		require.NoFileExists(t, attackerCanonicalPath)
 		require.FileExists(t, victimPath)
@@ -1780,7 +2335,7 @@ func TestLegacyProfileStateMigrationSkipsUnsafeOrIneligibleCandidates(t *testing
 		require.NoError(t, legacyState.Save(legacyPath))
 		canonicalPath := service.profileSpecificStatePath(profileID, "state.json")
 
-		require.NoError(t, service.migrateLegacyProfileStatePath(profileID, "state.json"))
+		require.NoError(t, service.migrateLegacyProfileStatePath(profileID, "state.json", canonicalPath))
 		require.NoFileExists(t, canonicalPath)
 		require.FileExists(t, legacyPath)
 	})
@@ -1800,7 +2355,7 @@ func TestLegacyProfileStateMigrationSkipsUnsafeOrIneligibleCandidates(t *testing
 		}
 		canonicalPath := service.profileSpecificStatePath(profileID, "state.json")
 
-		require.NoError(t, service.migrateLegacyProfileStatePath(profileID, "state.json"))
+		require.NoError(t, service.migrateLegacyProfileStatePath(profileID, "state.json", canonicalPath))
 		require.NoFileExists(t, canonicalPath)
 		_, err := os.Lstat(legacyPath)
 		require.NoError(t, err)
@@ -1821,7 +2376,7 @@ func TestLegacyProfileStateMigrationSkipsUnsafeOrIneligibleCandidates(t *testing
 		legacyState.UpdateBook("legacy-book", 0.25, "IN_PROGRESS")
 		require.NoError(t, legacyState.Save(legacyPath))
 
-		require.NoError(t, service.migrateLegacyProfileStatePath(profileID, "state.json"))
+		require.NoError(t, service.migrateLegacyProfileStatePath(profileID, "state.json", canonicalPath))
 		migrated, err := statepkg.LoadState(canonicalPath)
 		require.NoError(t, err)
 		_, exists := migrated.GetBookState("canonical-book")
@@ -1853,12 +2408,6 @@ func TestCreateProfileRejectsStateFilenameLengthAfterLegacyIDEncoding(t *testing
 
 func profileStatusForTest(t *testing.T, service *MultiUserService, profileID string) *SyncProfileStatus {
 	t.Helper()
-	service.statusMutex.RLock()
-	status := cloneProfileStatus(service.profileStatuses[profileID])
-	service.statusMutex.RUnlock()
-	if status != nil {
-		return status
-	}
 	statuses, err := service.GetAllProfileStatuses()
 	require.NoError(t, err)
 	for _, candidate := range statuses {
@@ -1874,6 +2423,16 @@ func profileStatusForTest(t *testing.T, service *MultiUserService, profileID str
 		}
 	}
 	return nil
+}
+
+// cachedProfileStatusForTest reads the already-published per-profile status
+// without querying SQLite. It is used only while another profile's database
+// write is deliberately blocked, to verify status-cache publication remains
+// independent of persistence.
+func cachedProfileStatusForTest(service *MultiUserService, profileID string) *SyncProfileStatus {
+	service.statusMutex.RLock()
+	defer service.statusMutex.RUnlock()
+	return cloneProfileStatus(service.profileStatuses[profileID])
 }
 
 func newStatusLookupService(t *testing.T) (*MultiUserService, *gorm.DB) {

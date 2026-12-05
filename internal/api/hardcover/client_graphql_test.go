@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
@@ -19,6 +21,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type graphqlRoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f graphqlRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 // TestGraphQLQuery_BookByASIN tests the GraphQL query functionality with a mock API server
 // This is a unit test that doesn't require a real token
@@ -210,16 +218,14 @@ func TestGraphQLRequestLogsWaitForAdmissionDuringDailyPause(t *testing.T) {
 	err := client.GraphQLQuery(ctx, `query Paused { books { id } }`, nil, &result)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Zero(t, requests.Load())
-	assert.NotContains(t, logs.String(), `"message":"Executing GraphQL request"`)
-	assert.NotContains(t, logs.String(), `"message":"GraphQL request body"`)
+	assert.NotContains(t, logs.String(), "query Paused", "query data must not be logged before rate-limit admission")
 
 	client.rateLimiter.ResetRate()
 	logs.Reset()
 	err = client.GraphQLQuery(context.Background(), `query Admitted { books { id } }`, nil, &result)
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), requests.Load())
-	assert.Contains(t, logs.String(), `"message":"Executing GraphQL request"`)
-	assert.Contains(t, logs.String(), `"message":"GraphQL request body"`)
+	assert.Contains(t, logs.String(), "query Admitted", "query data is logged only after the HTTP request is admitted")
 }
 
 func TestGraphQLQuery_RetriesOn429ThenSucceeds(t *testing.T) {
@@ -286,6 +292,249 @@ func TestGraphQLQuery_FailsFastOn400(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, 1, int(atomic.LoadInt32(&attempts)))
 	assert.Contains(t, err.Error(), "non-retryable HTTP error")
+}
+
+func TestGraphQLMutationBudgetIsCheckedAfterRateLimitAdmission(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer server.Close()
+
+	client := CreateTestClient(server)
+	client.rateLimiter = util.NewRateLimiter(time.Nanosecond, 1, client.logger)
+	client.rateLimiter.OnRateLimit(75 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	ctx = WithMinimumMutationBudget(ctx, 150*time.Millisecond)
+	var result struct{}
+
+	err := client.GraphQLMutation(ctx, `mutation CreateEdition { insert_edition { id } }`, nil, &result)
+
+	require.ErrorIs(t, err, ErrMutationInsufficientBudget)
+	assert.NotErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+	assert.Zero(t, requests.Load(), "the mutation must not reach HTTP after admission consumes the reserve")
+
+	client.rateLimiter.ResetRate()
+	release, err := client.rateLimiter.Acquire(context.Background())
+	require.NoError(t, err, "the permit must be released when the reserve guard exits")
+	release()
+}
+
+func TestGraphQLMutationWithMinimumBudgetDoesNotRetryAfterPossibleSend(t *testing.T) {
+	transportFailure := errors.New("connection reset after request write")
+	tests := []struct {
+		name          string
+		status        int
+		body          string
+		redirectTo    string
+		transportErr  error
+		wantHTTPError bool
+		wantMessage   string
+	}{
+		{
+			name:         "transport error",
+			transportErr: transportFailure,
+			wantMessage:  "connection reset after request write",
+		},
+		{
+			name:          "retryable HTTP response",
+			status:        http.StatusServiceUnavailable,
+			body:          "temporarily unavailable",
+			wantHTTPError: true,
+			wantMessage:   "temporarily unavailable",
+		},
+		{
+			name:        "redirect response",
+			status:      http.StatusTemporaryRedirect,
+			redirectTo:  "/replayed-mutation",
+			wantMessage: "HTTP redirect status 307",
+		},
+		{
+			name:        "GraphQL error response",
+			status:      http.StatusOK,
+			body:        `{"errors":[{"message":"edition insert rejected"}]}`,
+			wantMessage: "edition insert rejected",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if test.redirectTo != "" && r.URL.Path == "/" {
+					http.Redirect(w, r, test.redirectTo, test.status)
+					return
+				}
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+
+			client := CreateTestClient(server)
+			client.maxRetries = 3
+			client.retryDelay = time.Millisecond
+			var attempts atomic.Int32
+			transport := client.httpClient.Transport.(*headerAddingTransport)
+			transport.rt = graphqlRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				if test.transportErr != nil {
+					return nil, test.transportErr
+				}
+				return http.DefaultTransport.RoundTrip(req)
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			ctx = WithMinimumMutationBudget(ctx, 500*time.Millisecond)
+			var result struct{}
+
+			err := client.GraphQLMutation(ctx, `mutation CreateEdition { insert_edition { id } }`, nil, &result)
+
+			require.ErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+			assert.Equal(t, int32(1), attempts.Load(), "an opted-in mutation must not retry after its first possible send")
+			assert.Contains(t, err.Error(), test.wantMessage, "the original failure should remain visible")
+			if test.transportErr != nil {
+				assert.ErrorIs(t, err, transportFailure)
+			}
+			if test.wantHTTPError {
+				var httpErr *HTTPError
+				require.ErrorAs(t, err, &httpErr)
+				assert.Equal(t, test.status, httpErr.StatusCode)
+			}
+		})
+	}
+}
+
+func TestGraphQLMutationClassifiesOnlyObservedScopeDenialsAndProbeValidation(t *testing.T) {
+	const validationBody = `{"errors":[{"message":"missing required field 'book'","extensions":{"path":"$.selectionSet.upsert_book.args.book","code":"validation-failed"}}],"data":null}`
+	tests := []struct {
+		name           string
+		query          string
+		status         int
+		body           string
+		wantScope      bool
+		wantProbeProof bool
+	}{
+		{
+			name:      "observed insert edition HTTP scope denial",
+			query:     `mutation CreateEdition { insert_edition { id } }`,
+			status:    http.StatusForbidden,
+			body:      `{"error":"insufficient_scope","error_description":"Missing scopes: write:catalog:append","scope":"write:catalog:append"}`,
+			wantScope: true,
+		},
+		{
+			name:      "observed regional upsert HTTP scope denial",
+			query:     `mutation ImportRegional { upsert_book { id } }`,
+			status:    http.StatusForbidden,
+			body:      `{"error":"insufficient_scope","error_description":"Missing scopes: write:catalog:append","scope":"write:catalog:append"}`,
+			wantScope: true,
+		},
+		{
+			name:   "unrelated HTTP forbidden remains ambiguous",
+			query:  `mutation CreateEdition { insert_edition { id } }`,
+			status: http.StatusForbidden,
+			body:   `{"error":"insufficient_scope","error_description":"Missing scopes: write:catalog:edit","scope":"write:catalog:edit"}`,
+		},
+		{
+			name:   "HTTP denial with extra result remains ambiguous",
+			query:  `mutation CreateEdition { insert_edition { id } }`,
+			status: http.StatusForbidden,
+			body:   `{"error":"insufficient_scope","error_description":"Missing scopes: write:catalog:append","scope":"write:catalog:append","data":{"insert_edition":{"id":1}}}`,
+		},
+		{
+			name:  "unknown insert edition field remains ambiguous",
+			query: `mutation CreateEdition { insert_edition { id } }`,
+			body:  `{"errors":[{"message":"field 'insert_edition' not found in type: 'mutation_root'","extensions":{"code":"validation-failed"}}]}`,
+		},
+		{
+			name:  "unknown upsert book field remains ambiguous",
+			query: `mutation ImportRegional { upsert_book { id } }`,
+			body:  `{"errors":[{"message":"field 'upsert_book' not found in type: 'mutation_root'","extensions":{"code":"validation-failed"}}]}`,
+		},
+		{
+			name:  "ordinary GraphQL array error path remains parseable",
+			query: `mutation ImportRegional { upsert_book { id } }`,
+			body:  `{"errors":[{"message":"field 'upsert_book' not found in type: 'mutation_root'","extensions":{"path":["mutation_root","upsert_book"],"code":"validation-failed"}}]}`,
+		},
+		{
+			name:           "exact validation-only probe proves missing required book argument",
+			query:          upsertBookCapabilityProbeMutation,
+			body:           validationBody,
+			wantProbeProof: true,
+		},
+		{
+			name:   "exact validation message with HTTP 201 remains ambiguous",
+			query:  upsertBookCapabilityProbeMutation,
+			status: http.StatusCreated,
+			body:   validationBody,
+		},
+		{
+			name:  "matching validation message with wrong path remains ambiguous",
+			query: upsertBookCapabilityProbeMutation,
+			body:  `{"errors":[{"message":"missing required field 'book'","extensions":{"path":"$.other.path","code":"validation-failed"}}],"data":null}`,
+		},
+		{
+			name:  "matching validation path with wrong message remains ambiguous",
+			query: upsertBookCapabilityProbeMutation,
+			body:  `{"errors":[{"message":"missing required field 'edition'","extensions":{"path":"$.selectionSet.upsert_book.args.book","code":"validation-failed"}}],"data":null}`,
+		},
+		{
+			name:  "different validation error remains ambiguous",
+			query: `mutation CreateEdition { insert_edition { id } }`,
+			body:  `{"errors":[{"message":"field 'update_book' not found in type: 'mutation_root'","extensions":{"code":"validation-failed"}}]}`,
+		},
+		{
+			name:  "authorization code without validation proof remains ambiguous",
+			query: `mutation CreateEdition { insert_edition { id } }`,
+			body:  `{"errors":[{"message":"field 'insert_edition' not found in type: 'mutation_root'","extensions":{"code":"permission-denied"}}]}`,
+		},
+		{
+			name:  "validation error with data remains ambiguous",
+			query: `mutation CreateEdition { insert_edition { id } }`,
+			body:  `{"data":{"insert_edition":{"id":1}},"errors":[{"message":"field 'insert_edition' not found in type: 'mutation_root'","extensions":{"code":"validation-failed"}}]}`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if test.status != 0 {
+					w.WriteHeader(test.status)
+				}
+				_, _ = io.WriteString(w, test.body)
+			}))
+			defer server.Close()
+
+			client := CreateTestClient(server)
+			client.maxRetries = 3
+			client.retryDelay = time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			ctx = WithMinimumMutationBudget(ctx, 500*time.Millisecond)
+			var result struct{}
+
+			err := client.GraphQLMutation(ctx, test.query, nil, &result)
+
+			require.Error(t, err)
+			assert.EqualValues(t, 1, requests.Load(), "budgeted mutations must not be retried after a possible send")
+			if test.wantScope {
+				require.ErrorIs(t, err, ErrMutationScopeDenied)
+				assert.NotErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+			} else if test.wantProbeProof {
+				require.ErrorIs(t, err, errUpsertBookMissingRequiredArgument)
+				assert.NotErrorIs(t, err, ErrMutationScopeDenied)
+				assert.NotErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+			} else {
+				require.ErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+				assert.NotErrorIs(t, err, ErrMutationScopeDenied)
+			}
+		})
+	}
 }
 
 func TestGraphQLQuery_BoundsRetryAfterPause(t *testing.T) {
@@ -520,4 +769,166 @@ func TestGraphQLQuery_UsesConfiguredTimeoutAndReleasesPermit(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("stalled test handler did not finish")
 	}
+}
+
+func TestBudgetedMutationAdmissionReportsQuotaOnlyWhenQuotaCausedTheWait(t *testing.T) {
+	tests := []struct {
+		name               string
+		configure          func(*util.RateLimiter)
+		occupyPermit       bool
+		wantDailyLow       bool
+		wantDailyExhausted bool
+	}{
+		{
+			name: "daily quota is low",
+			configure: func(rl *util.RateLimiter) {
+				rl.WithRateLimitHeaders(&http.Response{Header: http.Header{
+					"Ratelimit":        {`"daily";r=48;t=3600`},
+					"Ratelimit-Policy": {`"daily";q=5000;w=86400`},
+				}})
+			},
+			wantDailyLow: true,
+		},
+		{
+			name: "daily quota is exhausted",
+			configure: func(rl *util.RateLimiter) {
+				rl.WithRateLimitHeaders(&http.Response{Header: http.Header{
+					"Ratelimit":        {`"daily";r=0;t=3600`},
+					"Ratelimit-Policy": {`"daily";q=5000;w=86400`},
+				}})
+			},
+			wantDailyExhausted: true,
+		},
+		{
+			name:      "ordinary rate delay",
+			configure: func(rl *util.RateLimiter) { rl.OnRateLimit(time.Hour) },
+		},
+		{
+			name: "concurrency wait with stale low quota",
+			configure: func(rl *util.RateLimiter) {
+				rl.WithRateLimitHeaders(&http.Response{Header: http.Header{
+					"Ratelimit":        {`"daily";r=48;t=3600`},
+					"Ratelimit-Policy": {`"daily";q=5000;w=86400`},
+				}})
+			},
+			occupyPermit: true,
+			wantDailyLow: false,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"data":{}}`)
+			}))
+			defer server.Close()
+
+			client := CreateTestClient(server)
+			client.rateLimiter = util.NewRateLimiter(10*time.Millisecond, 1, client.logger)
+			var release func()
+			if test.occupyPermit {
+				var err error
+				release, err = client.rateLimiter.Acquire(context.Background())
+				require.NoError(t, err)
+				defer release()
+			}
+			test.configure(client.rateLimiter)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+			defer cancel()
+			ctx = WithMinimumMutationBudget(ctx, 5*time.Millisecond)
+			var result struct{}
+			err := client.GraphQLMutation(ctx, `mutation AddEdition { insert_edition { id } }`, nil, &result)
+
+			require.ErrorIs(t, err, ErrMutationInsufficientBudget)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, test.wantDailyLow, errors.Is(err, ErrMutationDailyQuotaLow))
+			assert.Equal(t, test.wantDailyExhausted, errors.Is(err, ErrMutationDailyQuotaExhausted))
+			assert.NotErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+			assert.Zero(t, requests.Load(), "a mutation canceled before admission must not reach HTTP")
+		})
+	}
+}
+
+func TestBudgetedMutationConcurrencyWaitDoesNotReportDailyQuotaPacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		client := &Client{
+			baseURL:     "http://hardcover.test/graphql",
+			authToken:   "test-token",
+			logger:      logger.Get(),
+			rateLimiter: util.NewRateLimiter(10*time.Millisecond, 1, logger.Get()),
+			maxRetries:  0,
+			httpClient: &http.Client{Transport: graphqlRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				requests.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"data":{}}`)),
+					Request:    req,
+				}, nil
+			})},
+		}
+		releaseHeldPermit, err := client.rateLimiter.Acquire(context.Background())
+		require.NoError(t, err)
+		client.rateLimiter.WithRateLimitHeaders(&http.Response{Header: http.Header{
+			"Ratelimit":        {`"daily";r=48;t=48`},
+			"Ratelimit-Policy": {`"daily";q=5000;w=86400`},
+		}})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		ctx = WithMinimumMutationBudget(ctx, 2*time.Second)
+		started := make(chan struct{})
+		result := make(chan error, 1)
+		go func() {
+			close(started)
+			var response struct{}
+			result <- client.GraphQLMutation(ctx, `mutation AddEdition { insert_edition { id } }`, nil, &response)
+		}()
+		<-started
+		synctest.Wait() // the mutation is blocked on the held concurrency permit
+		go func() {
+			time.Sleep(1200 * time.Millisecond)
+			releaseHeldPermit()
+		}()
+		err = <-result
+
+		require.ErrorIs(t, err, ErrMutationInsufficientBudget)
+		assert.NotErrorIs(t, err, ErrMutationDailyQuotaLow)
+		assert.Zero(t, requests.Load(), "a mutation rejected by the reserve guard must not reach HTTP")
+		client.rateLimiter.ResetRate()
+		release, acquireErr := client.rateLimiter.Acquire(context.Background())
+		require.NoError(t, acquireErr, "reserve rejection releases the acquired permit")
+		release()
+	})
+}
+
+func TestBudgetedMutationThatUsesLowQuotaPacingRetainsQuotaCauseAtReserveGuard(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{}}`)
+	}))
+	defer server.Close()
+
+	client := CreateTestClient(server)
+	client.rateLimiter = util.NewRateLimiter(10*time.Millisecond, 1, client.logger)
+	client.rateLimiter.WithRateLimitHeaders(&http.Response{Header: http.Header{
+		"Ratelimit":        {`"daily";r=48;t=48`},
+		"Ratelimit-Policy": {`"daily";q=5000;w=86400`},
+	}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ctx = WithMinimumMutationBudget(ctx, 2900*time.Millisecond)
+	var result struct{}
+	err := client.GraphQLMutation(ctx, `mutation AddEdition { insert_edition { id } }`, nil, &result)
+
+	require.ErrorIs(t, err, ErrMutationInsufficientBudget)
+	require.ErrorIs(t, err, ErrMutationDailyQuotaLow)
+	assert.NotErrorIs(t, err, ErrMutationOutcomeAmbiguous)
+	assert.Zero(t, requests.Load(), "a quota delay that consumes the reserve must stop before HTTP")
 }

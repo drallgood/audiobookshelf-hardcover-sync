@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Audiobookshelf-Hardcover Sync - Sync Profile Management</title>
     <link rel="icon" type="image/x-icon" href="favicon.ico">
-    <link rel="stylesheet" href="styles.css?v=20260915">
+    <link rel="stylesheet" href="styles.css?v=20260927">
 </head>
 <body>
     <div class="container">
@@ -150,6 +150,12 @@
                     </div>
 
                     <div class="form-group">
+                        <label for="ownership-recheck-days">Ownership recheck interval (days)</label>
+                        <input type="number" id="ownership-recheck-days" name="ownership_recheck_days" min="0" max="106751" step="1" value="30" required>
+                        <small>Reuse ownership confirmations for this many days. Use 0 to check every time ownership is processed. Default: 30.</small>
+                    </div>
+
+                    <div class="form-group">
                         <label>
                             <input type="checkbox" id="include-ebooks" name="include_ebooks">
                             Include Ebooks
@@ -180,7 +186,7 @@
                     <div class="form-group">
                         <label for="audnexus-region">Audnexus Region:</label>
                         <input type="text" id="audnexus-region" name="audnexus_region" placeholder="e.g., ca, uk" maxlength="2">
-                        <small>Two-letter region code for Audible ASIN lookups (us, ca, uk, au, de, fr). Leave empty for default.</small>
+                        <small>Preferred Audnexus region (us, ca, uk, au, de, fr, es, in, it, jp). The default preference is US.</small>
                     </div>
                 </div>
 
@@ -275,6 +281,12 @@
                     </div>
 
                     <div class="form-group">
+                        <label for="edit-ownership-recheck-days">Ownership recheck interval (days)</label>
+                        <input type="number" id="edit-ownership-recheck-days" name="ownership_recheck_days" min="0" max="106751" step="1" value="30" required>
+                        <small>Reuse ownership confirmations for this many days. Use 0 to check every time ownership is processed. Default: 30.</small>
+                    </div>
+
+                    <div class="form-group">
                         <label>
                             <input type="checkbox" id="edit-include-ebooks" name="include_ebooks">
                             Include Ebooks
@@ -305,7 +317,7 @@
                     <div class="form-group">
                         <label for="edit-audnexus-region">Audnexus Region:</label>
                         <input type="text" id="edit-audnexus-region" name="audnexus_region" placeholder="e.g., ca, uk" maxlength="2">
-                        <small>Two-letter region code for Audible ASIN lookups (us, ca, uk, au, de, fr). Leave empty for default.</small>
+                        <small>Preferred Audnexus region (us, ca, uk, au, de, fr, es, in, it, jp). The default preference is US.</small>
                     </div>
                 </div>
 
@@ -317,6 +329,11 @@
         </div>
     </div>
 
+    <!-- Edition create / forget-match dialog -->
+    <div id="edition-modal" class="modal">
+        <div id="edition-modal-content" class="modal-content"></div>
+    </div>
+
     <!-- Loading Overlay -->
     <div id="loading-overlay" class="loading-overlay">
         <div class="loading-spinner"></div>
@@ -326,6 +343,6 @@
     <!-- Toast Notifications -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script src="app.js?v=20260915"></script>
+    <script src="app.js?v=20261005"></script>
 </body>
 </html>

@@ -37,6 +37,44 @@ If you previously used environment variables for configuration, you will need to
 
 ## Breaking Changes
 
+### Audiobookshelf URL trust
+
+Configure Audiobookshelf URLs as absolute `http://` or `https://` URLs. In
+particular, an `edition` CLI configuration that used a bare host or host:port
+must add a scheme. Audiobookshelf requests now connect directly and ignore
+`HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`; deployments that previously used a
+proxy need a direct route to the configured Audiobookshelf server. These
+requirements apply to both network trust modes.
+
+### Audiobook identifier fallback and saved matches
+
+Audiobooks now try regional Audible mappings, ISBN, and exact audiobook edition
+ASIN, in that order. A completed mapping miss permits ISBN matching even when
+Audiobookshelf has a valid ASIN; lookup errors and conflicting results block
+lower-priority matching. Previously unmatched books may therefore sync
+automatically on their next run, including reading progress and enabled
+ownership updates.
+Ebook matching is unchanged.
+
+Verified audiobook ISBN matches without an ASIN are now saved for reuse.
+Audiobook ISBN matches with an ASIN and audiobook edition-ASIN fallbacks remain
+temporary. Incremental sync resolves these temporary matches again and uses
+progress checkpoints to avoid repeating writes for an unchanged target.
+
+Synced and already-current fallback matches with a valid ASIN offer **Import
+Audible edition**. A verified import replaces the local match with its returned
+book, edition, and regional Audible identifier, then invalidates old progress
+checkpoints. The returned book may differ from the fallback target. Existing
+reading progress and history on the previous Hardcover book stay there; the
+preview explains this before submission. If ownership syncing marked the old
+book as Owned, importing a different target does not remove its Owned-list entry.
+
+No configuration or manual state migration is required. Sync Status displays
+the underlying identifier method, with **(temporary)** on temporary audiobook
+fallbacks. See the [match-method table in README.md](README.md#matching-and-saved-editions).
+Audiobook edition creation never writes the ABS Audible ASIN to `editions.asin`,
+and a failed Audible import never falls back to inserting that ASIN.
+
 ### Sync Status API
 
 The legacy global sync, per-profile status, and summary endpoints were removed.
@@ -93,12 +131,22 @@ have an administrator remove the old profile to prevent duplicate syncs.
 
 Note: The Hardcover client now uses a unified configuration builder in both single-user and multi-user modes. It honors `hardcover.base_url` (defaulting to the official endpoint) and all `rate_limit.*` settings.
 
+### Audnex Region Preferences
+
+Service-mode sync, edition drafts, and edition creation use the legacy
+`AUDIOBOOKSHELF_AUDNEXUS_REGION` setting as a fallback when a profile has no
+saved `sync_config.audnexus_region`, and US when neither is set. When a
+single-user config is migrated to profile storage, its legacy region is copied
+to the `default` profile. To prefer a different region for one profile, set
+`audnexus_region` for it through `PUT /api/profiles/{id}/config`.
+
 ### Data Storage Changes
 - **State File**: The application now maintains state between runs in a JSON file
   - **Migration**: Ensure the directory for state files exists (default: "./data")
   - **Configuration**: Set via `sync.state_file` in config.yaml
   - **Compatibility**: A legacy v1 timestamp-only file at the configured `sync.state_file` path is accepted with empty checkpoints so the first run rebuilds them. Unversioned legacy `books` files and v2 checkpoint files at that path are retained and normalized to the current explicit state version on their next save; no book-field conversion is required.
   - **Previous cache location**: `./cache/sync_state.json` is no longer read or relocated. Those v1-only files contained timestamp metadata now superseded by database timestamps; the first sync after upgrading writes per-book checkpoints to `sync.state_file` (default: `./data/sync_state.json`).
+  - **Edition associations and downgrade limit**: This release stores confirmed audiobook matches from exact regional Audible mappings alongside sync checkpoints. It reads existing sync state schema `3.0` checkpoints without losing their book records and writes sync state schema `4.0`. The previous application release `v4.0.0` reads sync state schemas only through `3.0`, so it cannot use a `4.0` state file; the application does not convert it back. Before upgrading, copy each state file you may need for rollback. Restore a schema `3.0` copy to roll back with the previous checkpoints. If no such copy is available, point the older application at a new or empty state-file path so it can rebuild checkpoints. For CLI configuration use `sync.state_file` or `SYNC_STATE_FILE`; for a web profile use its `sync_config.state_file`. The rejected schema `4.0` file remains untouched, but its saved edition associations cannot be used by the older application.
 - **Mismatch Files**: Mismatches are now stored as individual files in a dedicated directory
   - **Migration**: Ensure the mismatch directory exists (default: "./mismatches")
   - **Configuration**: Set via `paths.mismatch_output_dir` in config.yaml

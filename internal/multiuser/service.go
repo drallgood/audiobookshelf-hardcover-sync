@@ -14,12 +14,12 @@ import (
 	"time"
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
-	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/database"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync"
 	statepkg "github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync/state"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/util"
 )
 
 const maxStateFileComponentBytes = 255
@@ -31,6 +31,10 @@ var ErrProfileStateFileNameTooLong = errors.New("profile-specific state path com
 // ErrProfileStateFilePathNotAllowed indicates that an API-provided state-file
 // path is absolute or escapes the effective data directory.
 var ErrProfileStateFilePathNotAllowed = errors.New("profile-specific state file path must remain under the data directory")
+
+// ErrInvalidAudiobookshelfURL indicates that a profile's Audiobookshelf URL
+// is malformed or not permitted by the deployment's network trust mode.
+var ErrInvalidAudiobookshelfURL = errors.New("invalid Audiobookshelf profile URL")
 
 // ErrProfileNotFound indicates that a requested active sync profile is absent.
 var ErrProfileNotFound = errors.New("sync profile not found")
@@ -44,6 +48,10 @@ var ErrSyncAlreadyTerminal = errors.New("sync already terminal")
 
 // ErrProfileDeleting indicates that profile lifecycle teardown is in progress.
 var ErrProfileDeleting = errors.New("sync profile is being deleted")
+
+// ErrProfileStateBusy indicates that another process currently owns a profile's
+// sync state file, so an out-of-band state mutation cannot safely proceed.
+var ErrProfileStateBusy = errors.New("profile sync state is busy")
 
 // SyncProfileStatus represents the sync status for a profile
 type SyncProfileStatus struct {
@@ -93,22 +101,29 @@ type profileRunGate struct {
 
 // MultiUserService manages sync operations for multiple users
 type MultiUserService struct {
-	repository       *database.Repository
-	logger           *logger.Logger
-	globalConfig     *config.Config
-	profileStatuses  map[string]*SyncProfileStatus
-	statusMutex      stdSync.RWMutex
-	activeSyncs      map[string]context.CancelFunc
-	activeRuns       map[string]activeSyncRun
-	syncMutex        stdSync.RWMutex
-	syncWaitGroup    stdSync.WaitGroup
-	syncServices     map[string]*sync.Service // Maps profile ID to its sync service
-	serviceRuns      map[string]uint64
-	latestRuns       map[string]activeSyncRun
-	profileGates     map[string]*profileRunGate
-	servicesMutex    stdSync.RWMutex
-	admissionMutex   stdSync.Mutex
-	deletingProfiles map[string]struct{}
+	repository                      *database.Repository
+	logger                          *logger.Logger
+	globalConfig                    *config.Config
+	hardcoverClientMutex            stdSync.Mutex
+	editionCapabilityCache          map[editionCapabilityCacheKey]editionCapabilityCacheEntry
+	editionCapabilityFlights        map[editionCapabilityFlightKey]*editionCapabilityFlight
+	editionCapabilityRefreshFlights map[editionCapabilityRefreshKey]*editionCapabilityRefreshFlight
+	editionCapabilityClients        map[string]editionCapabilityClientEntry
+	editionCapabilityGenerations    map[string]uint64
+	profileHardcoverRateLimiters    map[profileHardcoverRateLimiterKey]*util.RateLimiter
+	profileStatuses                 map[string]*SyncProfileStatus
+	statusMutex                     stdSync.RWMutex
+	activeSyncs                     map[string]context.CancelFunc
+	activeRuns                      map[string]activeSyncRun
+	syncMutex                       stdSync.RWMutex
+	syncWaitGroup                   stdSync.WaitGroup
+	syncServices                    map[string]*sync.Service // Maps profile ID to its sync service
+	serviceRuns                     map[string]uint64
+	latestRuns                      map[string]activeSyncRun
+	profileGates                    map[string]*profileRunGate
+	servicesMutex                   stdSync.RWMutex
+	admissionMutex                  stdSync.Mutex
+	deletingProfiles                map[string]struct{}
 	// deletedProfiles are lifecycle tombstones: they prevent late callbacks or
 	// new admissions from recreating a removed profile's gate after cleanup.
 	deletedProfiles       map[string]struct{}
@@ -121,18 +136,24 @@ type MultiUserService struct {
 // NewMultiUserService creates a new multi-user service
 func NewMultiUserService(repo *database.Repository, globalConfig *config.Config, log *logger.Logger) *MultiUserService {
 	return &MultiUserService{
-		repository:       repo,
-		logger:           log,
-		globalConfig:     globalConfig,
-		profileStatuses:  make(map[string]*SyncProfileStatus),
-		activeSyncs:      make(map[string]context.CancelFunc),
-		activeRuns:       make(map[string]activeSyncRun),
-		syncServices:     make(map[string]*sync.Service),
-		serviceRuns:      make(map[string]uint64),
-		latestRuns:       make(map[string]activeSyncRun),
-		profileGates:     make(map[string]*profileRunGate),
-		deletingProfiles: make(map[string]struct{}),
-		deletedProfiles:  make(map[string]struct{}),
+		repository:                      repo,
+		logger:                          log,
+		globalConfig:                    globalConfig,
+		editionCapabilityCache:          make(map[editionCapabilityCacheKey]editionCapabilityCacheEntry),
+		editionCapabilityFlights:        make(map[editionCapabilityFlightKey]*editionCapabilityFlight),
+		editionCapabilityRefreshFlights: make(map[editionCapabilityRefreshKey]*editionCapabilityRefreshFlight),
+		editionCapabilityClients:        make(map[string]editionCapabilityClientEntry),
+		editionCapabilityGenerations:    make(map[string]uint64),
+		profileHardcoverRateLimiters:    make(map[profileHardcoverRateLimiterKey]*util.RateLimiter),
+		profileStatuses:                 make(map[string]*SyncProfileStatus),
+		activeSyncs:                     make(map[string]context.CancelFunc),
+		activeRuns:                      make(map[string]activeSyncRun),
+		syncServices:                    make(map[string]*sync.Service),
+		serviceRuns:                     make(map[string]uint64),
+		latestRuns:                      make(map[string]activeSyncRun),
+		profileGates:                    make(map[string]*profileRunGate),
+		deletingProfiles:                make(map[string]struct{}),
+		deletedProfiles:                 make(map[string]struct{}),
 	}
 }
 
@@ -195,19 +216,167 @@ func (s *MultiUserService) GetProfile(profileID string) (*database.ProfileWithTo
 	return s.repository.GetProfile(profileID)
 }
 
+// GetProfileHardcoverSettings loads only the current Hardcover credential and
+// sync configuration. Run-detail projection uses it to suppress expired or
+// token-rotated recovery capabilities without decrypting the ABS token.
+func (s *MultiUserService) GetProfileHardcoverSettings(profileID string) (*database.ProfileHardcoverSettings, error) {
+	return s.repository.GetProfileHardcoverSettings(profileID)
+}
+
+// ForgetAssociationResult describes a profile-local request to forget an ABS
+// item's confirmed Hardcover match.
+type ForgetAssociationResult struct {
+	ABSItemID            string                       `json:"abs_item_id"`
+	PreviousResolution   *ForgetAssociationResolution `json:"previous_resolution"`
+	AssociationRemoved   bool                         `json:"association_removed"`
+	PersistentChangeMade bool                         `json:"persistent_change_made"`
+	DryRun               bool                         `json:"dry_run"`
+}
+
+// ForgetAssociationResolution is the caller-visible target portion of a
+// stored local association. Source identifiers and correction details are
+// intentionally kept inside the sync state file.
+type ForgetAssociationResolution struct {
+	HardcoverBookID    string `json:"hardcover_book_id"`
+	HardcoverEditionID string `json:"hardcover_edition_id"`
+	ReadingFormat      string `json:"reading_format"`
+	Provenance         string `json:"provenance"`
+}
+
+// ForgetEditionAssociation removes an item's local Hardcover association and
+// its incremental checkpoints. The profile run gate prevents a new sync from
+// starting during the transaction; the state-file lock coordinates with CLI
+// syncs and other processes sharing the same file.
+func (s *MultiUserService) ForgetEditionAssociation(profileID, absItemID string) (*ForgetAssociationResult, error) {
+	s.admissionMutex.Lock()
+	if s.shuttingDown {
+		s.admissionMutex.Unlock()
+		return nil, ErrServiceShuttingDown
+	}
+	if _, deleting := s.deletingProfiles[profileID]; deleting {
+		s.admissionMutex.Unlock()
+		return nil, ErrProfileDeleting
+	}
+	if _, deleted := s.deletedProfiles[profileID]; deleted {
+		s.admissionMutex.Unlock()
+		return nil, ErrProfileNotFound
+	}
+	gate := s.profileGate(profileID)
+	s.admissionMutex.Unlock()
+
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if gate.deleted {
+		return nil, ErrProfileNotFound
+	}
+
+	s.syncMutex.RLock()
+	_, active := s.activeSyncs[profileID]
+	s.syncMutex.RUnlock()
+	if active {
+		return nil, fmt.Errorf("%w for profile %s", ErrSyncAlreadyActive, profileID)
+	}
+
+	profile, err := s.GetProfile(profileID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load profile %s for forget-match: %w", profileID, err)
+	}
+	if profile == nil {
+		return nil, fmt.Errorf("%w: %s", ErrProfileNotFound, profileID)
+	}
+	if err := s.validatePersistedProfileStateFile(profileID, profile.SyncConfig.StateFile); err != nil {
+		return nil, fmt.Errorf("invalid persisted state file for profile %s: %w", profileID, err)
+	}
+
+	statePath := s.profileSpecificStatePath(profileID, profile.SyncConfig.StateFile)
+	fileLock, err := statepkg.AcquireFileLock(statePath)
+	if err != nil {
+		if errors.Is(err, statepkg.ErrStateFileLocked) {
+			return nil, fmt.Errorf("%w for profile %s: %w", ErrProfileStateBusy, profileID, err)
+		}
+		return nil, fmt.Errorf("failed to lock state file for profile %s: %w", profileID, err)
+	}
+	defer func() { _ = fileLock.Close() }()
+
+	// Resolve the canonical or legacy source without changing it. This keeps
+	// dry runs read-only and lets an absent association remain a true no-op.
+	_, loadPath, isLegacy, err := s.profileStateSourcePath(profileID, profile.SyncConfig.StateFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to locate state file for profile %s: %w", profileID, err)
+	}
+	if !isLegacy {
+		loadPath = fileLock.StatePath()
+	}
+	state, err := statepkg.LoadState(loadPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load state file for profile %s: %w", profileID, err)
+	}
+
+	result := &ForgetAssociationResult{
+		ABSItemID: absItemID,
+		DryRun:    profile.SyncConfig.DryRun,
+	}
+	if association, exists := state.GetAssociation(absItemID); exists {
+		result.PreviousResolution = &ForgetAssociationResolution{
+			HardcoverBookID:    association.HardcoverBookID,
+			HardcoverEditionID: association.HardcoverEditionID,
+			ReadingFormat:      association.ReadingFormat,
+			Provenance:         association.Provenance,
+		}
+	}
+	if result.DryRun || result.PreviousResolution == nil {
+		return result, nil
+	}
+	// Clear pending recovery state only when forgetting an existing association.
+	// If this write fails, leave the association intact so a later forget can retry.
+	if err := s.ClearEditionActionsForProfileItem(profileID, absItemID); err != nil {
+		return nil, fmt.Errorf("failed to clear pending edition requests for profile %s item %s: %w", profileID, absItemID, err)
+	}
+
+	if _, removed := state.RemoveAssociation(absItemID); !removed {
+		return result, nil
+	}
+	if err := state.Save(fileLock.StatePath()); err != nil {
+		return nil, fmt.Errorf("failed to save forgotten match for profile %s: %w", profileID, err)
+	}
+	if isLegacy {
+		s.backupMigratedLegacyProfileState(profileID, loadPath)
+	}
+	result.AssociationRemoved = true
+	result.PersistentChangeMade = true
+	return result, nil
+}
+
 // CreateProfile creates a new sync profile
 func (s *MultiUserService) CreateProfile(profileID, name, audiobookshelfURL, audiobookshelfToken, hardcoverToken string, syncConfig database.SyncConfigData) error {
 	return s.CreateProfileForUser(profileID, name, audiobookshelfURL, audiobookshelfToken, hardcoverToken, syncConfig, "")
 }
 
+// AudiobookshelfNetworkTrust returns the deployment-scoped URL trust mode.
+// Profile settings cannot change this policy.
+func (s *MultiUserService) AudiobookshelfNetworkTrust() string {
+	if s.globalConfig == nil || strings.TrimSpace(s.globalConfig.Audiobookshelf.NetworkTrust) == "" {
+		return audiobookshelf.NetworkTrustAllowPrivate
+	}
+	return strings.TrimSpace(s.globalConfig.Audiobookshelf.NetworkTrust)
+}
+
 // CreateProfileForUser creates a profile owned by ownerUserID.
 func (s *MultiUserService) CreateProfileForUser(profileID, name, audiobookshelfURL, audiobookshelfToken, hardcoverToken string, syncConfig database.SyncConfigData, ownerUserID string) error {
+	normalizedURL, err := audiobookshelf.ValidateBaseURL(audiobookshelfURL, s.AudiobookshelfNetworkTrust())
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidAudiobookshelfURL, err)
+	}
+	audiobookshelfURL = normalizedURL
+	syncConfig.AudnexusRegion = s.normalizeProfileAudnexusRegion(profileID, syncConfig.AudnexusRegion)
+	syncConfig.OwnershipRecheckDays = normalizeProfileOwnershipRecheckDays(syncConfig.OwnershipRecheckDays)
 	if err := s.validateProfileStateFile(profileID, syncConfig.StateFile); err != nil {
 		return err
 	}
 	if err := s.repository.CreateProfileForUser(profileID, name, audiobookshelfURL, audiobookshelfToken, hardcoverToken, syncConfig, ownerUserID); err != nil {
 		return err
 	}
+	s.invalidateEditionCapabilityProfile(profileID, true)
 	s.admissionMutex.Lock()
 	delete(s.deletedProfiles, profileID)
 	s.admissionMutex.Unlock()
@@ -221,12 +390,85 @@ func (s *MultiUserService) UpdateProfile(profileID, name string) error {
 
 // UpdateProfileConfig updates profile configuration
 func (s *MultiUserService) UpdateProfileConfig(profileID, audiobookshelfURL, audiobookshelfToken, hardcoverToken string, syncConfig database.SyncConfigData) error {
+	normalizedURL, err := audiobookshelf.ValidateBaseURL(audiobookshelfURL, s.AudiobookshelfNetworkTrust())
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidAudiobookshelfURL, err)
+	}
+	audiobookshelfURL = normalizedURL
+	s.admissionMutex.Lock()
+	if _, deleted := s.deletedProfiles[profileID]; deleted {
+		s.admissionMutex.Unlock()
+		return fmt.Errorf("%w: %s", ErrProfileNotFound, profileID)
+	}
+	var gate *profileRunGate
+	if _, deleting := s.deletingProfiles[profileID]; deleting {
+		s.syncMutex.RLock()
+		gate = s.profileGates[profileID]
+		s.syncMutex.RUnlock()
+	} else {
+		gate = s.profileGate(profileID)
+	}
+	s.admissionMutex.Unlock()
+	if gate == nil {
+		return fmt.Errorf("%w: %s", ErrProfileNotFound, profileID)
+	}
+
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	if gate.deleted {
+		return fmt.Errorf("%w: %s", ErrProfileNotFound, profileID)
+	}
+
+	syncConfig.AudnexusRegion = s.normalizeProfileAudnexusRegion(profileID, syncConfig.AudnexusRegion)
+	syncConfig.OwnershipRecheckDays = normalizeProfileOwnershipRecheckDays(syncConfig.OwnershipRecheckDays)
 	if syncConfig.StateFile != "" {
 		if err := s.validateProfileStateFile(profileID, syncConfig.StateFile); err != nil {
 			return err
 		}
 	}
-	return s.repository.UpdateUserConfig(profileID, audiobookshelfURL, audiobookshelfToken, hardcoverToken, syncConfig)
+	invalidateRateLimiter := false
+	if hardcoverToken != "" {
+		currentSettings, err := s.repository.GetProfileHardcoverSettings(profileID)
+		if err != nil {
+			return fmt.Errorf("failed to read current Hardcover token for profile %s: %w", profileID, err)
+		}
+		if currentSettings == nil {
+			return fmt.Errorf("%w: %s", ErrProfileNotFound, profileID)
+		}
+		invalidateRateLimiter = hardcoverTokenFingerprint(currentSettings.HardcoverToken) != hardcoverTokenFingerprint(hardcoverToken)
+	}
+	if err := s.repository.UpdateUserConfig(profileID, audiobookshelfURL, audiobookshelfToken, hardcoverToken, syncConfig); err != nil {
+		return err
+	}
+	if invalidateRateLimiter {
+		s.invalidateEditionCapabilityProfile(profileID, true)
+	}
+	return nil
+}
+
+// ProfileAudnexusRegion returns the Audnex region preference that sync, edition
+// drafts, and edition creation use for a profile. A profile's own region wins;
+// without one, it falls back to the legacy global
+// `audiobookshelf.audnexus_region` so service-mode sync matches one-time sync,
+// which builds its service directly from the loaded configuration. This keeps
+// the legacy setting effective for migrated profiles whose sync config predates
+// the per-profile region. The result is not normalized.
+func (s *MultiUserService) ProfileAudnexusRegion(syncConfig database.SyncConfigData) string {
+	if syncConfig.AudnexusRegion != "" || s.globalConfig == nil {
+		return syncConfig.AudnexusRegion
+	}
+	return s.globalConfig.Audiobookshelf.AudnexusRegion
+}
+
+func (s *MultiUserService) normalizeProfileAudnexusRegion(profileID, region string) string {
+	normalized, valid := config.NormalizeAudnexusRegion(region)
+	if !valid && s.logger != nil {
+		s.logger.Warn("Unknown Audnex region preference; using US", map[string]interface{}{
+			"profileID": profileID,
+			"region":    region,
+		})
+	}
+	return normalized
 }
 
 // DeleteProfile deletes a sync profile
@@ -264,6 +506,7 @@ func (s *MultiUserService) DeleteProfile(profileID string) error {
 		s.admissionMutex.Unlock()
 		return deleteErr
 	}
+	s.invalidateEditionCapabilityProfile(profileID, true)
 	gate.mu.Unlock()
 
 	// Starts admitted before the deletion marker wait at the gate; workers are
@@ -1112,7 +1355,9 @@ func (s *MultiUserService) performSync(ctx context.Context, profileID string, pr
 	defer s.finishActiveRun(profileID, generation)
 	// Create profile-specific config
 	config := s.createProfileSpecificConfig(profileConfig)
-	if err := s.migrateLegacyProfileStatePath(profileID, profileConfig.SyncConfig.StateFile); err != nil {
+	if err := s.withProfileStateFileLock(profileID, profileConfig.SyncConfig.StateFile, func(lockedStatePath string) error {
+		return s.migrateLegacyProfileStatePath(profileID, profileConfig.SyncConfig.StateFile, lockedStatePath)
+	}); err != nil {
 		status := &SyncProfileStatus{
 			ProfileID:   profileID,
 			ProfileName: profileConfig.Profile.Name,
@@ -1126,22 +1371,24 @@ func (s *MultiUserService) performSync(ctx context.Context, profileID string, pr
 		return
 	}
 
-	// Create clients
-	absClient := audiobookshelf.NewClient(profileConfig.AudiobookshelfURL, profileConfig.AudiobookshelfToken)
-
-	// Build Hardcover client config using global settings (rate limits/base URL)
-	hcCfg := hardcover.DefaultClientConfig()
-	if s.globalConfig != nil {
-		if s.globalConfig.Hardcover.BaseURL != "" {
-			hcCfg.BaseURL = s.globalConfig.Hardcover.BaseURL
+	// Create clients with the deployment-wide Audiobookshelf destination policy.
+	absClient, err := audiobookshelf.NewClientWithNetworkTrust(
+		profileConfig.AudiobookshelfURL, profileConfig.AudiobookshelfToken, s.AudiobookshelfNetworkTrust(),
+	)
+	if err != nil {
+		status := &SyncProfileStatus{ProfileID: profileID, ProfileName: profileConfig.Profile.Name}
+		if run, ok := s.activeRun(profileID, generation); ok {
+			snapshot := newRunSnapshot(profileID, run, string(sync.RunPhaseFailed))
+			snapshot.RunError = fmt.Sprintf("Invalid Audiobookshelf client configuration: %v", err)
+			applySnapshotToStatus(status, snapshot)
+			s.publishFinalStatus(profileID, generation, status)
 		}
-		if s.globalConfig.RateLimit.Rate > 0 {
-			hcCfg.RateLimit = s.globalConfig.RateLimit.Rate
-		}
-		if s.globalConfig.RateLimit.MaxConcurrent > 0 {
-			hcCfg.MaxConcurrent = s.globalConfig.RateLimit.MaxConcurrent
-		}
+		return
 	}
+
+	// Build the profile's Hardcover client with the same token-scoped request
+	// limiter used by create and capability operations.
+	hcCfg := s.hardcoverClientConfig()
 
 	s.logger.Debug("Initializing Hardcover client (multi-user)", map[string]interface{}{
 		"profile_id":     profileID,
@@ -1150,7 +1397,7 @@ func (s *MultiUserService) performSync(ctx context.Context, profileID string, pr
 		"max_concurrent": hcCfg.MaxConcurrent,
 	})
 
-	hcClient := hardcover.NewClientWithConfig(hcCfg, profileConfig.HardcoverToken, s.logger)
+	hcClient := s.NewHardcoverClientForProfile(profileID, profileConfig.HardcoverToken)
 
 	// Create sync service bound to the accepted run identity. This preserves the
 	// queued run ID/timestamp through service initialization and Sync startup.
@@ -1541,6 +1788,7 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 
 	// Apply all sync config values from the profile
 	config.Sync.Incremental = syncConfig.Incremental
+	config.Sync.OwnershipRecheckDays = effectiveProfileOwnershipRecheckDays(syncConfig.OwnershipRecheckDays)
 	// Make state file path profile-specific to avoid conflicts. Keep this
 	// derivation centralized because profile creation/update validation must
 	// inspect the exact path used by runtime setup.
@@ -1556,7 +1804,7 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	config.Sync.DryRun = syncConfig.DryRun
 	config.Sync.TestBookFilter = syncConfig.TestBookFilter
 	config.Sync.TestBookLimit = syncConfig.TestBookLimit
-	config.Audiobookshelf.AudnexusRegion = syncConfig.AudnexusRegion
+	config.Audiobookshelf.AudnexusRegion = s.normalizeProfileAudnexusRegion(profileConfig.Profile.ID, s.ProfileAudnexusRegion(syncConfig))
 
 	// Debug logging to verify the config is being applied correctly
 	s.logger.Debug("Applied sync config for profile", map[string]interface{}{
@@ -1567,6 +1815,22 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	})
 
 	return &config
+}
+
+func normalizeProfileOwnershipRecheckDays(days *int) *int {
+	if days == nil || (*days >= 0 && *days <= config.MaxOwnershipRecheckDays) {
+		return days
+	}
+	defaultDays := config.DefaultOwnershipRecheckDays
+	return &defaultDays
+}
+
+func effectiveProfileOwnershipRecheckDays(days *int) int {
+	days = normalizeProfileOwnershipRecheckDays(days)
+	if days == nil {
+		return config.DefaultOwnershipRecheckDays
+	}
+	return *days
 }
 
 func (s *MultiUserService) profileSpecificStatePath(profileID, configuredPath string) string {
@@ -1587,101 +1851,141 @@ func (s *MultiUserService) profileStateBasePath(configuredPath string) string {
 	return statePath
 }
 
+// withProfileStateFileLock holds the canonical profile state lock for one
+// state-file operation. It is used for pre-sync legacy migration; Sync then
+// reacquires the lock and loads a fresh snapshot before processing books. The
+// operation receives the resolved path protected by this lock.
+func (s *MultiUserService) withProfileStateFileLock(profileID, configuredPath string, operation func(string) error) (err error) {
+	if operation == nil {
+		return errors.New("profile state operation is required")
+	}
+	statePath := s.profileSpecificStatePath(profileID, configuredPath)
+	stateLock, err := statepkg.AcquireFileLock(statePath)
+	if err != nil {
+		return fmt.Errorf("failed to acquire profile state lock: %w", err)
+	}
+	defer func() {
+		if closeErr := stateLock.Close(); closeErr != nil {
+			wrapped := fmt.Errorf("failed to release profile state lock: %w", closeErr)
+			if err != nil {
+				err = errors.Join(err, wrapped)
+			} else {
+				err = wrapped
+			}
+		}
+	}()
+	return operation(stateLock.StatePath())
+}
+
 // migrateLegacyProfileStatePath preserves state written before profile IDs were
 // encoded into a single filename component. It only reads a regular, non-symlink
 // file whose lexical and resolved parent paths remain under the canonical state
 // file directory. The canonical copy is written atomically by State.Save before
 // the old file is renamed to a recoverable .migrated backup.
-func (s *MultiUserService) migrateLegacyProfileStatePath(profileID, configuredPath string) error {
-	canonicalPath, err := filepath.Abs(s.profileSpecificStatePath(profileID, configuredPath))
+func (s *MultiUserService) migrateLegacyProfileStatePath(profileID, configuredPath, lockedStatePath string) error {
+	_, sourcePath, isLegacy, err := s.profileStateSourcePath(profileID, configuredPath)
 	if err != nil {
-		return fmt.Errorf("resolve canonical state path: %w", err)
+		return err
+	}
+	if !isLegacy {
+		return nil
+	}
+
+	legacyState, err := statepkg.LoadState(sourcePath)
+	if err != nil {
+		return fmt.Errorf("load legacy state file: %w", err)
+	}
+	if err := legacyState.Save(lockedStatePath); err != nil {
+		return fmt.Errorf("save migrated state file: %w", err)
+	}
+
+	s.backupMigratedLegacyProfileState(profileID, sourcePath)
+	return nil
+}
+
+func (s *MultiUserService) backupMigratedLegacyProfileState(profileID, sourcePath string) {
+	backupPath := sourcePath + ".migrated"
+	if _, err := os.Lstat(backupPath); err == nil {
+		if s.logger != nil {
+			s.logger.Warn("Migrated legacy sync state while preserving the existing backup", map[string]interface{}{
+				"profileID": profileID,
+				"path":      sourcePath,
+			})
+		}
+		return
+	} else if !os.IsNotExist(err) {
+		if s.logger != nil {
+			s.logger.Warn("Migrated legacy sync state but could not inspect its backup path", map[string]interface{}{
+				"profileID": profileID,
+				"path":      sourcePath,
+				"error":     err.Error(),
+			})
+		}
+		return
+	}
+	if err := os.Rename(sourcePath, backupPath); err != nil && s.logger != nil {
+		s.logger.Warn("Migrated legacy sync state but could not rename the original", map[string]interface{}{
+			"profileID": profileID,
+			"path":      sourcePath,
+			"error":     err.Error(),
+		})
+	}
+}
+
+// profileStateSourcePath identifies a safe pre-encoded state file without
+// changing it. Dry-run callers use the source path directly so even a needed
+// legacy migration remains read-only.
+func (s *MultiUserService) profileStateSourcePath(profileID, configuredPath string) (canonicalPath, sourcePath string, isLegacy bool, err error) {
+	canonicalPath, err = filepath.Abs(s.profileSpecificStatePath(profileID, configuredPath))
+	if err != nil {
+		return "", "", false, fmt.Errorf("resolve canonical state path: %w", err)
 	}
 	if _, err := os.Lstat(canonicalPath); err == nil {
-		return nil
+		return canonicalPath, canonicalPath, false, nil
 	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect canonical state path: %w", err)
+		return "", "", false, fmt.Errorf("inspect canonical state path: %w", err)
 	}
 	if !safeLegacyProfileIDPathSegments(profileID) {
-		return nil
+		return canonicalPath, canonicalPath, false, nil
 	}
 
 	legacyPath, err := filepath.Abs(s.legacyProfileStatePath(profileID, configuredPath))
 	if err != nil {
-		return fmt.Errorf("resolve legacy state path: %w", err)
+		return "", "", false, fmt.Errorf("resolve legacy state path: %w", err)
 	}
-	if legacyPath == canonicalPath {
-		return nil
+	if legacyPath == canonicalPath || !pathWithinDirectory(filepath.Dir(canonicalPath), legacyPath) {
+		return canonicalPath, canonicalPath, false, nil
 	}
 
-	stateDir := filepath.Dir(canonicalPath)
-	if !pathWithinDirectory(stateDir, legacyPath) {
-		return nil
-	}
-	resolvedStateDir, err := filepath.EvalSymlinks(stateDir)
+	resolvedStateDir, err := filepath.EvalSymlinks(filepath.Dir(canonicalPath))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return canonicalPath, canonicalPath, false, nil
 		}
-		return fmt.Errorf("resolve canonical state directory: %w", err)
+		return "", "", false, fmt.Errorf("resolve canonical state directory: %w", err)
 	}
 	resolvedLegacyDir, err := filepath.EvalSymlinks(filepath.Dir(legacyPath))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return canonicalPath, canonicalPath, false, nil
 		}
-		return fmt.Errorf("resolve legacy state directory: %w", err)
+		return "", "", false, fmt.Errorf("resolve legacy state directory: %w", err)
 	}
 	if !pathWithinDirectory(resolvedStateDir, resolvedLegacyDir) {
-		return nil
+		return canonicalPath, canonicalPath, false, nil
 	}
 
 	info, err := os.Lstat(legacyPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return canonicalPath, canonicalPath, false, nil
 		}
-		return fmt.Errorf("inspect legacy state path: %w", err)
+		return "", "", false, fmt.Errorf("inspect legacy state path: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil
+		return canonicalPath, canonicalPath, false, nil
 	}
-
-	legacyState, err := statepkg.LoadState(legacyPath)
-	if err != nil {
-		return fmt.Errorf("load legacy state file: %w", err)
-	}
-	if err := legacyState.Save(canonicalPath); err != nil {
-		return fmt.Errorf("save migrated state file: %w", err)
-	}
-
-	backupPath := legacyPath + ".migrated"
-	if _, err := os.Lstat(backupPath); err == nil {
-		if s.logger != nil {
-			s.logger.Warn("Migrated legacy sync state while preserving the existing backup", map[string]interface{}{
-				"profileID": profileID,
-				"path":      legacyPath,
-			})
-		}
-		return nil
-	} else if !os.IsNotExist(err) {
-		if s.logger != nil {
-			s.logger.Warn("Migrated legacy sync state but could not inspect its backup path", map[string]interface{}{
-				"profileID": profileID,
-				"path":      legacyPath,
-				"error":     err.Error(),
-			})
-		}
-		return nil
-	}
-	if err := os.Rename(legacyPath, backupPath); err != nil && s.logger != nil {
-		s.logger.Warn("Migrated legacy sync state but could not rename the original", map[string]interface{}{
-			"profileID": profileID,
-			"path":      legacyPath,
-			"error":     err.Error(),
-		})
-	}
-	return nil
+	return canonicalPath, legacyPath, true, nil
 }
 
 func pathWithinDirectory(directory, candidate string) bool {
@@ -1871,6 +2175,40 @@ func encodeProfileID(profileID string) string {
 func cloneSyncSnapshot(snapshot sync.SyncSnapshot) *sync.SyncSnapshot {
 	copyOf := snapshot
 	copyOf.BookOutcomes = append([]sync.BookOutcomeRecord(nil), snapshot.BookOutcomes...)
+	for i := range copyOf.BookOutcomes {
+		copyOf.BookOutcomes[i].EditionAction = cloneEditionAction(copyOf.BookOutcomes[i].EditionAction)
+	}
+	return &copyOf
+}
+
+func cloneEditionAction(action *sync.EditionActionRecord) *sync.EditionActionRecord {
+	if action == nil {
+		return nil
+	}
+	copyOf := *action
+	if action.Data != nil {
+		data := *action.Data
+		copyOf.Data = &data
+	}
+	if action.SubmittedBody != nil {
+		body := *action.SubmittedBody
+		body.Title = cloneString(action.SubmittedBody.Title)
+		body.Subtitle = cloneString(action.SubmittedBody.Subtitle)
+		body.ASIN = cloneString(action.SubmittedBody.ASIN)
+		body.ISBN10 = cloneString(action.SubmittedBody.ISBN10)
+		body.ISBN13 = cloneString(action.SubmittedBody.ISBN13)
+		body.ReleaseDate = cloneString(action.SubmittedBody.ReleaseDate)
+		body.EditionFormat = cloneString(action.SubmittedBody.EditionFormat)
+		copyOf.SubmittedBody = &body
+	}
+	return &copyOf
+}
+
+func cloneString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copyOf := *value
 	return &copyOf
 }
 

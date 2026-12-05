@@ -14,6 +14,7 @@ import (
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audnex"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/isbn"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
 )
@@ -27,11 +28,18 @@ var (
 type Collector struct {
 	lock       sync.Mutex
 	mismatches []BookMismatch
+	audnex     *audnex.Client
 }
 
 // NewCollector creates an empty mismatch collector.
 func NewCollector() *Collector {
 	return &Collector{}
+}
+
+// NewCollectorWithAudnexClient creates a collector with a run-scoped client
+// for optional Audnex enrichment.
+func NewCollectorWithAudnexClient(client *audnex.Client) *Collector {
+	return &Collector{audnex: client}
 }
 
 // newAudnexClient is a factory for creating Audnex API clients.
@@ -127,7 +135,10 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 		defer cancel()
 
 		// Create Audnex client and log the creation
-		audnexClient := newAudnexClient(logger.Get())
+		audnexClient := c.audnex
+		if audnexClient == nil {
+			audnexClient = newAudnexClient(logger.Get())
+		}
 		log.Debug("Created Audnex client for ASIN lookup", map[string]interface{}{
 			"asin":       metadata.ASIN,
 			"client_nil": audnexClient == nil,
@@ -275,18 +286,11 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 	}
 
 	// Extract ISBN10 and ISBN13 from metadata.ISBN if it's set
-	isbn10, isbn13 := "", ""
-	if metadata.ISBN != "" {
-		// Simple heuristic: ISBN10 is 10 chars, ISBN13 is 13 chars
-		if len(metadata.ISBN) == 10 {
-			isbn10 = metadata.ISBN
-		} else if len(metadata.ISBN) == 13 {
-			isbn13 = metadata.ISBN
-		}
-	}
+	isbn10, isbn13 := isbn.Split(metadata.ISBN)
 
-	// Default publisher values
-	publisherID := 1 // Default publisher ID
+	// Publisher values. A zero ID means the publisher is unresolved; the
+	// export writes 0 rather than guessing a publisher.
+	publisherID := 0
 	publisherName := metadata.Publisher
 
 	// If we have a Hardcover client and a publisher name, try to look up the publisher ID
@@ -308,7 +312,7 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 				"error": err.Error(),
 			})
 		} else {
-			logger.Get().Debug("Publisher not found, using default ID", map[string]interface{}{
+			logger.Get().Debug("Publisher not found, leaving publisher ID unset", map[string]interface{}{
 				"name": publisherName,
 			})
 		}
@@ -329,6 +333,7 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 	mismatch := BookMismatch{
 		// Core book information
 		BookID:          bookID,
+		ABSItemID:       audiobookShelfID,
 		Title:           metadata.Title,
 		Subtitle:        metadata.Subtitle,
 		Author:          metadata.AuthorName,
@@ -349,12 +354,13 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 
 		// Edition information
 		EditionFormat: "Audiobook",
+		Abridged:      metadata.Abridged,
 		EditionInfo:   "Audiobookshelf", // Only include platform info, no debug/error details
 		LanguageID:    1,                // Default to English
 		CountryID:     1,                // Default to US
 
 		// Publisher information
-		PublisherID: publisherID, // Use looked up or default publisher ID
+		PublisherID: publisherID, // Looked-up publisher ID, or 0 when unresolved
 		Publisher:   publisherName,
 
 		// Audiobookshelf-specific context
@@ -365,6 +371,11 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 		Reason:    reason,
 		Timestamp: time.Now().Unix(),
 		CreatedAt: time.Now(),
+	}
+	// An ebook item is exported as an ebook edition; an audiobook keeps the
+	// original export shape, with no reading format.
+	if strings.EqualFold(metadata.ReadingFormat, models.ReadingFormatEbook) {
+		mismatch.MarkEbook()
 	}
 
 	// If we have a Hardcover client, try to enrich with Hardcover-side details
@@ -381,6 +392,15 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 		// The lookups below must resolve editions of the source item's own format.
 		ctx, cancel := context.WithTimeout(hardcover.WithReadingFormat(hardcover.WithAudnexRegion(context.Background(), audnexusRegion), metadata.ReadingFormat), 10*time.Second)
 		defer cancel()
+
+		// Enrichment feeds the Add Edition target, so it must follow the same
+		// identifier precedence as sync matching.
+		sourceASIN, validSourceASIN := audnex.CanonicalASIN(metadata.ASIN)
+		isAudiobook := !strings.EqualFold(strings.TrimSpace(metadata.ReadingFormat), models.ReadingFormatEbook)
+		allowISBN := !isAudiobook || !validSourceASIN
+		if !isAudiobook {
+			sourceASIN = strings.TrimSpace(metadata.ASIN)
+		}
 
 		// Helper to apply Hardcover book details to mismatch
 		applyHC := func(hcBook *models.HardcoverBook) {
@@ -501,11 +521,11 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 					}
 				}
 				// If edition provides identifiers, try to resolve full book to get authors
-				if ed.ISBN13 != "" {
+				if allowISBN && ed.ISBN13 != "" {
 					if b, err := hc.SearchBookByISBN13(ctx, ed.ISBN13); err == nil && b != nil {
 						applyHC(b)
 					}
-				} else if ed.ISBN10 != "" {
+				} else if allowISBN && ed.ISBN10 != "" {
 					if b, err := hc.SearchBookByISBN10(ctx, ed.ISBN10); err == nil && b != nil {
 						applyHC(b)
 					}
@@ -531,16 +551,16 @@ func (c *Collector) AddWithMetadata(metadata MediaMetadata, bookID, editionID, r
 
 		// Fall back to provided identifiers
 		if mismatch.HardcoverAuthor == "" {
-			if isbn13 != "" {
+			if allowISBN && isbn13 != "" {
 				if b, err := hc.SearchBookByISBN13(ctx, isbn13); err == nil && b != nil {
 					applyHC(b)
 				}
-			} else if isbn10 != "" {
+			} else if allowISBN && isbn10 != "" {
 				if b, err := hc.SearchBookByISBN10(ctx, isbn10); err == nil && b != nil {
 					applyHC(b)
 				}
-			} else if metadata.ASIN != "" {
-				if b, err := hc.SearchBookByASIN(ctx, metadata.ASIN); err == nil && b != nil {
+			} else if sourceASIN != "" {
+				if b, err := hc.SearchBookByASIN(ctx, sourceASIN); err == nil && b != nil {
 					applyHC(b)
 				}
 			}
@@ -733,11 +753,6 @@ func saveToFile(ctx context.Context, hc hardcover.HardcoverClientInterface, outp
 		// Use the provided context and Hardcover client for author/narrator lookups
 		export := mismatch.ToEditionExport(ctx, hc)
 
-		// Set edition information if not already set - only include platform info, not debug/error details
-		if export.EditionInfo == "" {
-			export.EditionInfo = "Audiobookshelf"
-		}
-
 		// Convert to JSON with indentation for readability
 		jsonData, err := json.MarshalIndent(export, "", "  ")
 		if err != nil {
@@ -863,4 +878,6 @@ type MediaMetadata struct {
 	// ReadingFormat is the Hardcover reading format ("ebook" or "audiobook") that
 	// editions matching the source item must have. Empty means audiobook.
 	ReadingFormat string
+	// Abridged is true when the source item is marked abridged.
+	Abridged bool
 }
