@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **The web UI is now always reachable**: since the server always runs and authentication is disabled by default, deployments that previously ran headless now expose the profile API/UI on `server.port`. A startup warning is logged while authentication is disabled; enable `authentication.enabled` or restrict network access before exposing the port. See the migration guide.
+
+### Changed
+
+- **The web UI is always enabled**: headless/single-user mode is removed. The `server.enable_web_ui` config key and `ENABLE_WEB_UI` environment variable are gone (ignored if present), and startup now requires only `AUDIOBOOKSHELF_URL` — Audiobookshelf and Hardcover tokens are configured per profile in the web UI, or carried in from `config.yaml` by the automatic migration. `--server-only` still runs the web UI without the periodic sync scheduler.
+
+### Removed
+
+- **`--once` and the single-user config sync path**: the `--once` flag and its config-file-driven one-time sync were removed together with headless mode; invoking `--once` now fails with `flag provided but not defined: -once`. Run the service (or `--server-only`) and trigger syncs from the UI or API. An existing `config.yaml` becomes a default profile on first start, while environment-only setups must create a profile in the web UI.
+- **Dead single-user settings**: removed `sync.single_user_mode` / `SYNC_SINGLE_USER_MODE` and `sync.single_user_username` / `SYNC_SINGLE_USER_USERNAME`, which were loaded but never read. (#206)
+
 ## [v4.1.0] - 2026-12-05
 
 ### Security

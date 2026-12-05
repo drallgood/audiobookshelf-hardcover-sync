@@ -39,7 +39,7 @@ available but makes the explicit create operation fail.
 ./edition --config ./config.yaml prepopulate --book-id 12345 --reading-format ebook --output ebook.json
 # Input has no abs_item_id, so this create saves no ABS association.
 ./edition --config ./config.yaml create --input edition.json
-# Single-user sync: saves the match in the configured sync.state_file.
+# Saves the match in the configured sync.state_file.
 ./edition --config ./config.yaml create --input edition.json --abs-item-id li_123
 # Import by Audible ASIN: review the Audnexus preview, then confirm explicitly.
 ./edition --config ./config.yaml create --input audible.json --confirm-audnexus
@@ -62,7 +62,7 @@ The `--abs-item-id` and `--state-file` flags apply to `create`. An
 `--abs-item-id` flag overrides `abs_item_id` in the input JSON. When an ABS
 item ID is present in either place, the command saves the match in
 `--state-file`, or in the configured `sync.state_file` when the flag is
-omitted. That default suits the single-user sync.
+omitted.
 If a submitted ASIN or ISBN differs from the fetched item's identifier,
 the command stops before writing to Hardcover. Check the item and target book;
 pass `--confirm-identifier-correction` to make a deliberate correction. The
