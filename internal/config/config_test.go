@@ -68,6 +68,46 @@ hardcover:
 	assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
 }
 
+func TestValidateRequiresOnlyAudiobookshelfURL(t *testing.T) {
+	for _, key := range []string{"AUDIOBOOKSHELF_URL", "AUDIOBOOKSHELF_TOKEN", "HARDCOVER_TOKEN"} {
+		t.Setenv(key, "")
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(
+		"audiobookshelf:\n  url: https://abs.example\n  network_trust: allow_private\n",
+	), 0o600))
+
+	cfg, err := Load(path)
+	require.NoError(t, err, "a URL alone satisfies startup validation; tokens come from the web UI")
+	assert.Equal(t, "https://abs.example", cfg.Audiobookshelf.URL)
+	assert.Empty(t, cfg.Audiobookshelf.Token)
+	assert.Empty(t, cfg.Hardcover.Token)
+}
+
+func TestValidateRequiresAudiobookshelfURL(t *testing.T) {
+	for _, key := range []string{"AUDIOBOOKSHELF_URL", "AUDIOBOOKSHELF_TOKEN", "HARDCOVER_TOKEN"} {
+		t.Setenv(key, "")
+	}
+
+	_, err := Load("")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AUDIOBOOKSHELF_URL")
+}
+
+func TestLoadIgnoresRemovedSingleUserConfigKeys(t *testing.T) {
+	t.Setenv("AUDIOBOOKSHELF_URL", "https://abs.example")
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(
+		"server:\n  enable_web_ui: false\nsync:\n  single_user_mode: true\n  single_user_username: legacy\n",
+	), 0o600))
+
+	cfg, err := Load(path)
+	require.NoError(t, err, "removed keys are ignored rather than rejecting the file")
+	assert.Equal(t, "https://abs.example", cfg.Audiobookshelf.URL)
+}
+
 func TestLoadConfigSyncLibrariesFromFile(t *testing.T) {
 	t.Setenv("AUDIOBOOKSHELF_URL", "https://example.com/audiobookshelf")
 	t.Setenv("AUDIOBOOKSHELF_TOKEN", "test-audiobookshelf-token")
@@ -155,7 +195,7 @@ func TestAudiobookshelfConfigValidatesAndNormalizesURL(t *testing.T) {
 func TestLoadForToolLayersQuietlyWithoutServiceRequirements(t *testing.T) {
 	for _, key := range []string{
 		"AUDIOBOOKSHELF_URL", "AUDIOBOOKSHELF_TOKEN", "AUDIOBOOKSHELF_NETWORK_TRUST",
-		"AUDIOBOOKSHELF_AUDNEXUS_REGION", "HARDCOVER_TOKEN", "ENABLE_WEB_UI",
+		"AUDIOBOOKSHELF_AUDNEXUS_REGION", "HARDCOVER_TOKEN",
 	} {
 		t.Setenv(key, "")
 	}

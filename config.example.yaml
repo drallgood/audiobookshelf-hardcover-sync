@@ -2,7 +2,7 @@
 server:
   port: "8080"
   shutdown_timeout: "10s"  # Graceful shutdown timeout
-  enable_web_ui: false  # Enable web UI for multi-user mode (default: false)
+  # The web UI is always enabled; there is no enable_web_ui option.
 
 # Rate limiting configuration
 rate_limit:

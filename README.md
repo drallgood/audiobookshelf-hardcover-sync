@@ -30,13 +30,12 @@ The web interface supports desktop Chrome 84+, Edge 84+, Firefox 74+, and Safari
 
 ### Quick Start (Multi-User)
 
-1. **Start the application with web UI enabled**:
+1. **Start the application**:
    ```bash
-   # Using environment variable
-   ENABLE_WEB_UI=true ./audiobookshelf-hardcover-sync --server-only
-   
-   # Using config file (recommended)
-   # Set enable_web_ui: true in your config.yaml
+   # Web UI plus periodic sync
+   ./audiobookshelf-hardcover-sync
+
+   # Web UI only, without the periodic sync scheduler
    ./audiobookshelf-hardcover-sync --server-only
    ```
 
@@ -352,11 +351,11 @@ under **Verified ASIN aliases**. The profile API exposes the same settings as
 Run in dry-run mode first. Open **View Details**, then **Collection Sync**, to
 check the proposed changes before allowing writes. Use one writer per collection.
 
-Deleting a profile, turning collection sync off, or clearing all of its targets
-releases that profile's reservations. A one-time CLI sync uses the fixed profile
-ID `cli`, so it cannot co-manage a collection with a web profile. If a profile
-was removed outside the app, delete its entry from
-`<data_dir>/collection-ownership.json` and restart the service.
+Deleting a profile or clearing all of its targets releases that profile's
+reservations. A profile whose saved settings disable collection sync is treated
+as inactive, so another profile can replace its claims. If a profile was removed
+outside the app, delete its entry from `<data_dir>/collection-ownership.json` and
+restart the service.
 
 Synced and already-current books show a plain `Match method:` label:
 
@@ -970,71 +969,56 @@ connect directly and do not use `HTTP_PROXY`, `HTTPS_PROXY`, or
 | `RATE_LIMIT_RATE` | Minimum time between Hardcover API requests | unset | `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | unset | `1` |
 
-**Headless Mode** - Existing configuration-file and environment-variable setup (web UI disabled):
+### Configuration
 
-### Configuration Modes
+The application always runs the multi-user web UI. At startup it requires only
+`AUDIOBOOKSHELF_URL`; Audiobookshelf and Hardcover tokens are configured per
+profile in the web UI, or carried into the default profile from an existing
+`config.yaml` by the automatic migration.
 
-The application supports two distinct operating modes controlled by the `enable_web_ui` configuration option:
-
-#### Web UI Mode (Multi-User) - `enable_web_ui: true`
-- **Modern web interface** at `http://localhost:8080`
-- **Multi-user support** with individual token management
-- **REST API** for programmatic access
-- **Real-time monitoring** and control
-- **No token requirements** at startup (tokens configured via web UI)
-
-#### Headless Mode - `enable_web_ui: false` (default)
-- **Backward compatible** with existing setups
-- **Environment variable/configuration file** based token management
-- **No web interface** - runs as a service only
-- **Requires tokens** at startup via environment variables or config file
-
-> Note: In both single-user and multi-user modes, the Hardcover client is created with a unified configuration (NewClientWithConfig), honoring `hardcover.base_url` and `rate_limit.*` settings.
-
-### Configuration Options
+> Note: The Hardcover client is created with a unified configuration (NewClientWithConfig), honoring `hardcover.base_url` and `rate_limit.*` settings.
 
 #### Environment Variables
-- `ENABLE_WEB_UI`: Enable/disable web UI (`true`/`false`, default: `false`)
 - `AUDIOBOOKSHELF_URL`: Audiobookshelf server URL (required)
-- `AUDIOBOOKSHELF_TOKEN`: Audiobookshelf API token (required for single-user mode)
 - `AUDIOBOOKSHELF_NETWORK_TRUST`: Deployment-wide ABS destination policy
   (`allow_private` by default or `public_only`)
 - `AUDIOBOOKSHELF_AUDNEXUS_REGION`: Legacy Audnexus setting; used as the default region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`.
-- `HARDCOVER_TOKEN`: Hardcover API token (required for single-user mode)
+- `AUDIOBOOKSHELF_TOKEN`: Audiobookshelf API token, used to seed the default profile during migration (optional)
+- `HARDCOVER_TOKEN`: Hardcover API token, used to seed the default profile during migration (optional)
+
+The `ENABLE_WEB_UI` environment variable and `server.enable_web_ui` config key were removed and are ignored if present.
 
 #### Config File
 ```yaml
 server:
   port: 8080
-  enable_web_ui: true  # Enable web UI for multi-user mode
   shutdown_timeout: 30s
 
-# Single-user mode (when enable_web_ui: false)
 audiobookshelf:
   url: "https://audiobookshelf.example.com"
-  token: "your-audiobookshelf-token"
+  token: "your-audiobookshelf-token"   # optional: seeds the default profile on first start
 
 hardcover:
-  token: "your-hardcover-token"
+  token: "your-hardcover-token"         # optional: seeds the default profile on first start
 ```
 
 | Variable | Description | Maps to config | Notes |
 |----------|-------------|----------------|-------|
 | `CONFIG_PATH` | Path to config file | - | `./config.yaml` |
-| `AUDIOBOOKSHELF_URL` | URL of your AudiobookShelf instance | `audiobookshelf.url` | Legacy mode only |
-| `AUDIOBOOKSHELF_TOKEN` | AudiobookShelf API token | `audiobookshelf.token` | Legacy mode only |
-| `AUDIOBOOKSHELF_AUDNEXUS_REGION` | Legacy Audnexus setting | `audiobookshelf.audnexus_region` | Fallback region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`; carried into the default profile during single-user config migration. |
-| `HARDCOVER_TOKEN` | Hardcover API token | `hardcover.token` | Legacy mode only |
+| `AUDIOBOOKSHELF_URL` | URL of your AudiobookShelf instance | `audiobookshelf.url` | Required |
+| `AUDIOBOOKSHELF_TOKEN` | AudiobookShelf API token | `audiobookshelf.token` | Seeds the default profile during migration |
+| `AUDIOBOOKSHELF_AUDNEXUS_REGION` | Legacy Audnexus setting | `audiobookshelf.audnexus_region` | Fallback region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`; carried into the default profile during migration. |
+| `HARDCOVER_TOKEN` | Hardcover API token | `hardcover.token` | Seeds the default profile during migration |
 | `HARDCOVER_BASE_URL` | Hardcover API base URL | `hardcover.base_url` | Override default endpoint |
 | `RATE_LIMIT_RATE` | Min time between requests | `rate_limit.rate` | e.g. `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | `rate_limit.max_concurrent` | e.g. `1` |
-| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy mode only |
-| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Legacy mode only; set per profile in service mode |
-| `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Legacy mode only |
-| `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Legacy mode only |
-| `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Legacy mode only |
+| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Global scheduler interval |
+| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Global default; set per profile in the web UI |
+| `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Global default |
+| `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Global default |
+| `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Global default |
 
-> **💡 Tip**: Set `sync_config.audnexus_region` on each profile for sync, draft, and create lookups. When a profile has no region preference, these fall back to the legacy `audiobookshelf.audnexus_region` setting, which is also carried into the default profile when a single-user config is migrated.
+> **💡 Tip**: Set `sync_config.audnexus_region` on each profile for sync, draft, and create lookups. When a profile has no region preference, these fall back to the legacy `audiobookshelf.audnexus_region` setting, which is also carried into the default profile during migration.
 
 The profile region preference chooses the first marketplace to check, not the ASIN's
 assumed origin. Profile configuration updates preserve omitted settings;

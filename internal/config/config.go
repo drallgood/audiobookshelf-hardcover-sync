@@ -45,8 +45,6 @@ type Config struct {
 	Server struct {
 		Port            string        `yaml:"port" env:"PORT"`
 		ShutdownTimeout time.Duration `yaml:"shutdown_timeout" env:"SHUTDOWN_TIMEOUT"`
-		// EnableWebUI enables the web UI for multi-user mode (default: false)
-		EnableWebUI bool `yaml:"enable_web_ui" env:"ENABLE_WEB_UI"`
 	} `yaml:"server"`
 
 	// Sync configuration
@@ -71,10 +69,6 @@ type Config struct {
 		OwnershipRecheckDays int `yaml:"ownership_recheck_days" env:"SYNC_OWNERSHIP_RECHECK_DAYS"`
 		// Dry run mode - log actions without making changes
 		DryRun bool `yaml:"dry_run" env:"DRY_RUN"`
-		// Single-user mode - only sync books for the specified user
-		SingleUserMode bool `yaml:"single_user_mode" env:"SYNC_SINGLE_USER_MODE"`
-		// Single-user mode username
-		SingleUserUsername string `yaml:"single_user_username" env:"SYNC_SINGLE_USER_USERNAME"`
 		// Test book filter for debugging (regex pattern)
 		TestBookFilter string `yaml:"test_book_filter" env:"TEST_BOOK_FILTER"`
 		// Test book limit for debugging (0 = no limit)
@@ -262,7 +256,6 @@ func DefaultConfig() *Config {
 	// Set default values
 	cfg.Server.Port = "8080"
 	cfg.Server.ShutdownTimeout = 30 * time.Second
-	cfg.Server.EnableWebUI = false // Web UI is disabled by default for backward compatibility
 	cfg.Audiobookshelf.NetworkTrust = audiobookshelf.NetworkTrustAllowPrivate
 
 	// Default sync configuration
@@ -276,7 +269,6 @@ func DefaultConfig() *Config {
 	cfg.Sync.SyncOwned = false
 	cfg.Sync.OwnershipRecheckDays = DefaultOwnershipRecheckDays
 	cfg.Sync.DryRun = false
-	cfg.Sync.SingleUserMode = false
 	cfg.Sync.TestBookFilter = ""
 	cfg.Sync.TestBookLimit = 0
 	cfg.Sync.IncludeEbooks = false
@@ -362,17 +354,16 @@ func Load(configPath string) (*Config, error) {
 
 	// Log the final configuration
 	fmt.Println("Final configuration after validation and migration:")
-	fmt.Printf("Server:\n  port: %s\n  shutdown_timeout: %s\n  enable_web_ui: %v\n",
-		cfg.Server.Port, cfg.Server.ShutdownTimeout, cfg.Server.EnableWebUI)
+	fmt.Printf("Server:\n  port: %s\n  shutdown_timeout: %s\n",
+		cfg.Server.Port, cfg.Server.ShutdownTimeout)
 	fmt.Printf("Audiobookshelf:\n  url: %s\n  network_trust: %s\n  has_token: %v\n  audnexus_region: %s\n",
 		cfg.Audiobookshelf.URL, cfg.Audiobookshelf.NetworkTrust, cfg.Audiobookshelf.Token != "", cfg.Audiobookshelf.AudnexusRegion)
 	fmt.Printf("Hardcover:\n  has_token: %v\n  base_url: %s\n", cfg.Hardcover.Token != "", cfg.Hardcover.BaseURL)
-	fmt.Printf("Sync:\n  incremental: %v\n  state_file: %s\n  min_change_threshold: %d\n  sync_interval: %s\n  minimum_progress: %f\n  sync_want_to_read: %v\n  process_unread_books: %v\n  sync_owned: %v\n  ownership_recheck_days: %d\n  dry_run: %v\n  single_user_mode: %v\n  single_user_username: %s\n  test_book_filter: %s\n  test_book_limit: %d\n  include_ebooks: %v\n",
+	fmt.Printf("Sync:\n  incremental: %v\n  state_file: %s\n  min_change_threshold: %d\n  sync_interval: %s\n  minimum_progress: %f\n  sync_want_to_read: %v\n  process_unread_books: %v\n  sync_owned: %v\n  ownership_recheck_days: %d\n  dry_run: %v\n  test_book_filter: %s\n  test_book_limit: %d\n  include_ebooks: %v\n",
 		cfg.Sync.Incremental, cfg.Sync.StateFile, cfg.Sync.MinChangeThreshold,
 		cfg.Sync.SyncInterval, cfg.Sync.MinimumProgress, cfg.Sync.SyncWantToRead,
 		cfg.Sync.ProcessUnreadBooks, cfg.Sync.SyncOwned, cfg.Sync.OwnershipRecheckDays, cfg.Sync.DryRun,
-		cfg.Sync.SingleUserMode, cfg.Sync.SingleUserUsername, cfg.Sync.TestBookFilter,
-		cfg.Sync.TestBookLimit, cfg.Sync.IncludeEbooks)
+		cfg.Sync.TestBookFilter, cfg.Sync.TestBookLimit, cfg.Sync.IncludeEbooks)
 	fmt.Printf("Rate Limiting:\n  rate: %s\n  max_concurrent: %d\n",
 		cfg.RateLimit.Rate, cfg.RateLimit.MaxConcurrent)
 	fmt.Printf("Logging:\n  level: %s\n  format: %s\n",
@@ -400,11 +391,11 @@ func Load(configPath string) (*Config, error) {
 }
 
 // LoadForTool loads configuration for a standalone command without printing
-// the effective settings or requiring the sync service's single-user and web UI
-// fields. It applies defaults, the YAML file at configPath, and environment
-// overrides with the same precedence as Load. An empty configPath uses defaults
-// and the environment only; a non-empty configPath must name a readable file.
-// The Audiobookshelf network trust, URL, and Audnex region are validated and
+// the effective settings or requiring the sync service's server fields. It
+// applies defaults, the YAML file at configPath, and environment overrides with
+// the same precedence as Load. An empty configPath uses defaults and the
+// environment only; a non-empty configPath must name a readable file. The
+// Audiobookshelf network trust, URL, and Audnex region are validated and
 // normalized as in Validate, with warnings written to standard error.
 func LoadForTool(configPath string) (*Config, error) {
 	cfg, err := loadLayers(configPath, configPath != "")
@@ -502,55 +493,26 @@ func (c *Config) Validate() error {
 
 	var missing []string
 
-	// When web UI is disabled (single-user mode), require tokens
-	// When web UI is enabled, tokens can be configured via the web UI
-	if !c.Server.EnableWebUI {
-		// Single-user mode - require tokens
-		if c.Audiobookshelf.URL == "" {
-			missing = append(missing, "AUDIOBOOKSHELF_URL")
-		}
-		if c.Audiobookshelf.Token == "" {
-			missing = append(missing, "AUDIOBOOKSHELF_TOKEN")
-		}
-		if c.Hardcover.Token == "" {
-			missing = append(missing, "HARDCOVER_TOKEN")
-		}
+	// The web UI is always enabled: the Audiobookshelf URL is the only startup
+	// requirement. Audiobookshelf and Hardcover tokens are configured through
+	// the web UI, or carried into the default profile from an existing config
+	// file by the single-user config migration.
+	if c.Audiobookshelf.URL == "" {
+		missing = append(missing, "AUDIOBOOKSHELF_URL")
+	}
 
-		if len(missing) > 0 {
-			fmt.Printf("Required configuration fields are missing for single-user mode: %s\n", strings.Join(missing, ", "))
+	if len(missing) > 0 {
+		fmt.Printf("Required configuration fields are missing: %s\n", strings.Join(missing, ", "))
 
-			// Log the current configuration state (without sensitive data)
-			fmt.Printf("Current configuration state:\n")
-			fmt.Printf("  audiobookshelf_url: %s\n", c.Audiobookshelf.URL)
-			fmt.Printf("  has_audiobookshelf_token: %t\n", c.Audiobookshelf.Token != "")
-			fmt.Printf("  has_hardcover_token: %t\n", c.Hardcover.Token != "")
-			fmt.Printf("  web_ui_enabled: %t\n", c.Server.EnableWebUI)
+		// Log the current configuration state (without sensitive data)
+		fmt.Printf("Current configuration state:\n")
+		fmt.Printf("  audiobookshelf_url: %s\n", c.Audiobookshelf.URL)
+		fmt.Printf("  has_audiobookshelf_token: %t\n", c.Audiobookshelf.Token != "")
+		fmt.Printf("  has_hardcover_token: %t\n", c.Hardcover.Token != "")
 
-			return &ConfigError{
-				Field: strings.Join(missing, ", "),
-				Msg:   "required configuration values are missing for single-user mode",
-			}
-		}
-	} else {
-		// Web UI mode - only require URL, tokens can be configured via web UI
-		if c.Audiobookshelf.URL == "" {
-			missing = append(missing, "AUDIOBOOKSHELF_URL")
-		}
-
-		if len(missing) > 0 {
-			fmt.Printf("Required configuration fields are missing for web UI mode: %s\n", strings.Join(missing, ", "))
-
-			// Log the current configuration state (without sensitive data)
-			fmt.Printf("Current configuration state:\n")
-			fmt.Printf("  audiobookshelf_url: %s\n", c.Audiobookshelf.URL)
-			fmt.Printf("  has_audiobookshelf_token: %t\n", c.Audiobookshelf.Token != "")
-			fmt.Printf("  has_hardcover_token: %t\n", c.Hardcover.Token != "")
-			fmt.Printf("  web_ui_enabled: %t\n", c.Server.EnableWebUI)
-
-			return &ConfigError{
-				Field: strings.Join(missing, ", "),
-				Msg:   "required configuration values are missing for web UI mode",
-			}
+		return &ConfigError{
+			Field: strings.Join(missing, ", "),
+			Msg:   "required configuration values are missing",
 		}
 	}
 
@@ -752,9 +714,6 @@ func loadFromEnv(cfg *Config) {
 		if d, err := time.ParseDuration(timeout); err == nil {
 			cfg.Server.ShutdownTimeout = d
 		}
-	}
-	if enableWebUI := os.Getenv("ENABLE_WEB_UI"); enableWebUI != "" {
-		cfg.Server.EnableWebUI = strings.ToLower(enableWebUI) == "true"
 	}
 
 	// Application settings - Log level is handled by the Logging.Level field
