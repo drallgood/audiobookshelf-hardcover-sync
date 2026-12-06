@@ -3412,6 +3412,7 @@ test('profile create and update submit the selected ownership interval, includin
                 await app[method]({ target: { id: 'owned', ownership_recheck_days: String(days), reset() {} } });
                 const request = requests.find(body => body.sync_config);
                 assert.equal(request.sync_config.ownership_recheck_days, days);
+                assert.equal(Object.hasOwn(request.sync_config, 'sync_interval'), false);
             }
         }
     } finally {

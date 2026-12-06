@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Removed the ineffective per-profile Sync Interval setting. Automatic syncs still use the global `sync.sync_interval` setting. (#214)
+
 ## [v4.1.0] - 2026-12-05
 
 ### Security

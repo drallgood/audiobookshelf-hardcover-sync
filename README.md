@@ -959,6 +959,22 @@ The application supports two distinct operating modes controlled by the `enable_
 
 ### Configuration Options
 
+#### Automatic Sync Schedule
+
+The global `sync.sync_interval` setting controls how often all profiles sync
+(default: `1h`). Set it in `config.yaml`, with the `SYNC_INTERVAL` environment
+variable, or with the `--sync-interval` flag, then restart the service. Profiles
+cannot have separate schedules, and any previously saved profile interval is
+ignored.
+
+When automatic syncing is enabled, the service attempts an initial sync for
+each profile about five seconds after startup, without waiting for the regular
+interval. With `--server-only`, neither startup nor periodic syncs run.
+
+Both startup and periodic syncs use each profile's **Enable Incremental Sync**
+setting. Turn it off to run a full sync; there is no separate schedule for
+occasional full syncs alongside incremental runs.
+
 #### Environment Variables
 - `ENABLE_WEB_UI`: Enable/disable web UI (`true`/`false`, default: `false`)
 - `AUDIOBOOKSHELF_URL`: Audiobookshelf server URL (required)
@@ -994,7 +1010,7 @@ hardcover:
 | `HARDCOVER_BASE_URL` | Hardcover API base URL | `hardcover.base_url` | Override default endpoint |
 | `RATE_LIMIT_RATE` | Min time between requests | `rate_limit.rate` | e.g. `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | `rate_limit.max_concurrent` | e.g. `1` |
-| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy mode only |
+| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Global; applies to all profiles |
 | `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Legacy mode only; set per profile in service mode |
 | `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Legacy mode only |
 | `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Legacy mode only |

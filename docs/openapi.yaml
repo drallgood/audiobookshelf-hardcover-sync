@@ -244,6 +244,8 @@ components:
                 type: string
         sync_interval:
           type: string
+          deprecated: true
+          description: Legacy profile setting, ignored by the scheduler. Configure the global sync.sync_interval instead.
         minimum_progress:
           type: number
         sync_want_to_read:
