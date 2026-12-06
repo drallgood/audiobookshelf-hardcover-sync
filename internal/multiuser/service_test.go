@@ -2504,3 +2504,33 @@ func newStatusLookupService(t *testing.T) (*MultiUserService, *gorm.DB) {
 	repo := database.NewRepository(db, encryptor, logger.Get())
 	return NewMultiUserService(repo, config.DefaultConfig(), logger.Get()), db.GetDB()
 }
+
+func TestCollectionProfileActive(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	require.False(t, service.collectionProfileActive("missing"))
+
+	create := func(id string, cfg database.SyncConfigData) {
+		t.Helper()
+		require.NoError(t, service.repository.CreateProfile(id, id, "http://abs.example", "", "", cfg))
+	}
+	create("disabled", database.SyncConfigData{})
+	require.False(t, service.collectionProfileActive("disabled"))
+
+	create("no-targets", database.SyncConfigData{SyncCollections: true})
+	require.False(t, service.collectionProfileActive("no-targets"))
+
+	create("enabled", database.SyncConfigData{
+		SyncCollections:   true,
+		CollectionTargets: []config.CollectionTarget{{LibraryName: "Audiobooks", CollectionName: "Want to Read"}},
+	})
+	require.True(t, service.collectionProfileActive("enabled"))
+
+	create("list-only", database.SyncConfigData{
+		CollectionOnly: true,
+		ListSources:    []config.CollectionListSource{{ListID: 1, LibraryName: "Audiobooks", CollectionName: "Reading Queue"}},
+	})
+	require.True(t, service.collectionProfileActive("list-only"))
+
+	require.NoError(t, service.repository.DeleteProfile("enabled"))
+	require.False(t, service.collectionProfileActive("enabled"), "a soft-deleted profile is inactive")
+}

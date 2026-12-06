@@ -454,11 +454,15 @@ func (s *MultiUserService) collectionProfileActive(profileID string) bool {
 	if s.repository == nil {
 		return true
 	}
+	profile, metadataErr := s.repository.GetProfileMetadata(profileID)
+	if metadataErr != nil {
+		return true
+	}
+	if profile == nil {
+		return false
+	}
 	cfg, err := s.repository.GetProfileSyncConfig(profileID)
 	if err != nil {
-		if _, metadataErr := s.repository.GetProfileMetadata(profileID); metadataErr != nil {
-			return false
-		}
 		return true
 	}
 	if !cfg.SyncCollections && !cfg.CollectionOnly {
