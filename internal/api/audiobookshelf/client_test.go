@@ -2,6 +2,7 @@ package audiobookshelf
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -285,4 +286,271 @@ func TestGetListeningSessions(t *testing.T) {
 	require.Len(t, sessions, 1)
 	assert.Equal(t, "book1", sessions[0].ID)
 	assert.Equal(t, "Test Book", sessions[0].Media.Metadata.Title)
+}
+
+func TestGetCollectionsArrayShape(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		wantLen     int
+		wantMissing bool
+	}{
+		{
+			name:    "empty array is legitimate",
+			body:    `{"collections":[]}`,
+			wantLen: 0,
+		},
+		{
+			name:    "collection with empty books",
+			body:    `{"collections":[{"id":"c1","name":"C","libraryId":"l1","books":[]}]}`,
+			wantLen: 1,
+		},
+		{
+			name:        "missing array is malformed",
+			body:        `{}`,
+			wantMissing: true,
+		},
+		{
+			name:        "null array is malformed",
+			body:        `{"collections":null}`,
+			wantMissing: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/collections", r.URL.Path)
+				assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			collections, err := newTestClient(t, server.URL, "test-token").GetCollections(context.Background())
+			if tt.wantMissing {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, collections)
+			assert.Len(t, collections, tt.wantLen)
+		})
+	}
+}
+
+func TestGetCollectionArrayShape(t *testing.T) {
+	t.Run("empty books array is legitimate", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/api/collections/c1", r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","name":"C","libraryId":"l1","books":[]}`))
+		}))
+		defer server.Close()
+
+		collection, err := newTestClient(t, server.URL, "test-token").GetCollection(context.Background(), "c1")
+		require.NoError(t, err)
+		require.NotNil(t, collection.Books)
+		assert.Empty(t, collection.Books)
+	})
+
+	t.Run("missing books is malformed", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"c1","name":"C","libraryId":"l1"}`))
+		}))
+		defer server.Close()
+
+		_, err := newTestClient(t, server.URL, "test-token").GetCollection(context.Background(), "c1")
+		require.ErrorContains(t, err, "missing books array")
+	})
+
+	t.Run("empty ID is rejected before the request", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+		}))
+		defer server.Close()
+
+		_, err := newTestClient(t, server.URL, "test-token").GetCollection(context.Background(), "")
+		require.Error(t, err)
+		assert.Zero(t, requests.Load())
+	})
+}
+
+func TestCollectionMutationsWire(t *testing.T) {
+	tests := []struct {
+		name       string
+		call       func(*Client) error
+		method     string
+		path       string
+		wantBooks  []string
+		wantReturn string
+	}{
+		{
+			name: "create",
+			call: func(client *Client) error {
+				created, err := client.CreateCollection(context.Background(), "lib1", "New", []string{"b1", "b2"})
+				if err == nil {
+					assert.Equal(t, "c-new", created.ID)
+				}
+				return err
+			},
+			method:    http.MethodPost,
+			path:      "/api/collections",
+			wantBooks: []string{"b1", "b2"},
+		},
+		{
+			name: "batch add",
+			call: func(client *Client) error {
+				return client.BatchAddToCollection(context.Background(), "c1", []string{"b1"})
+			},
+			method:    http.MethodPost,
+			path:      "/api/collections/c1/batch/add",
+			wantBooks: []string{"b1"},
+		},
+		{
+			name: "batch remove",
+			call: func(client *Client) error {
+				return client.BatchRemoveFromCollection(context.Background(), "c1", []string{"b2"})
+			},
+			method:    http.MethodPost,
+			path:      "/api/collections/c1/batch/remove",
+			wantBooks: []string{"b2"},
+		},
+		{
+			name: "reorder",
+			call: func(client *Client) error {
+				return client.ReorderCollection(context.Background(), "c1", []string{"b2", "b1"})
+			},
+			method:    http.MethodPatch,
+			path:      "/api/collections/c1",
+			wantBooks: []string{"b2", "b1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tt.method, r.Method)
+				assert.Equal(t, tt.path, r.URL.Path)
+				assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
+				assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+
+				var request struct {
+					LibraryID string   `json:"libraryId"`
+					Name      string   `json:"name"`
+					Books     []string `json:"books"`
+				}
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+				assert.Equal(t, tt.wantBooks, request.Books)
+				if tt.method == http.MethodPost && tt.path == "/api/collections" {
+					assert.Equal(t, "lib1", request.LibraryID)
+					assert.Equal(t, "New", request.Name)
+				}
+
+				w.Header().Set("Content-Type", "application/json")
+				if tt.path == "/api/collections" {
+					_, _ = w.Write([]byte(`{"id":"c-new","name":"New","libraryId":"lib1","books":[]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer server.Close()
+
+			require.NoError(t, tt.call(newTestClient(t, server.URL, "test-token")))
+		})
+	}
+
+	t.Run("empty collection IDs are rejected before the request", func(t *testing.T) {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+		}))
+		defer server.Close()
+		client := newTestClient(t, server.URL, "test-token")
+
+		require.Error(t, client.BatchAddToCollection(context.Background(), "", []string{"b1"}))
+		require.Error(t, client.BatchRemoveFromCollection(context.Background(), "", []string{"b1"}))
+		require.Error(t, client.ReorderCollection(context.Background(), "", []string{"b1"}))
+		assert.Zero(t, requests.Load())
+	})
+}
+
+func TestGetLibraryItemsPagedArrayShape(t *testing.T) {
+	t.Run("successful page", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/api/libraries/lib1/items", r.URL.Path)
+			assert.Equal(t, "0", r.URL.Query().Get("minified"))
+			assert.Equal(t, "250", r.URL.Query().Get("limit"))
+			assert.Equal(t, "0", r.URL.Query().Get("page"))
+			assert.Empty(t, r.URL.Query().Get("include"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"results":[{"id":"b1"}],"total":1,"limit":250,"page":0}`))
+		}))
+		defer server.Close()
+
+		response, err := newTestClient(t, server.URL, "test-token").GetLibraryItemsPaged(context.Background(), "lib1", 250, 0)
+		require.NoError(t, err)
+		require.Len(t, response.Results, 1)
+		assert.Equal(t, "b1", response.Results[0].ID)
+		assert.Equal(t, 1, response.Total)
+	})
+
+	t.Run("quoted pagination values", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"results":[{"id":"b1"}],"total":1,"limit":"250","page":"0"}`))
+		}))
+		defer server.Close()
+
+		response, err := newTestClient(t, server.URL, "test-token").GetLibraryItemsPaged(context.Background(), "lib1", 250, 0)
+		require.NoError(t, err)
+		require.Len(t, response.Results, 1)
+		assert.Equal(t, 1, response.Total)
+	})
+
+	t.Run("empty page before declared total is not treated as absence", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"results":[],"total":10,"limit":250,"page":0}`))
+		}))
+		defer server.Close()
+
+		response, err := newTestClient(t, server.URL, "test-token").GetLibraryItemsPaged(context.Background(), "lib1", 250, 0)
+		require.NoError(t, err)
+		require.NotNil(t, response.Results)
+		assert.Empty(t, response.Results)
+		assert.Equal(t, 10, response.Total)
+	})
+
+	for _, tt := range []struct {
+		name string
+		body string
+	}{
+		{name: "missing results", body: `{"total":10,"limit":250,"page":0}`},
+		{name: "null results", body: `{"results":null,"total":10,"limit":250,"page":0}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+
+			_, err := newTestClient(t, server.URL, "test-token").GetLibraryItemsPaged(context.Background(), "lib1", 250, 0)
+			require.ErrorContains(t, err, "missing results array")
+		})
+	}
+
+	t.Run("page mismatch is rejected", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"results":[],"total":1,"limit":250,"page":3}`))
+		}))
+		defer server.Close()
+
+		_, err := newTestClient(t, server.URL, "test-token").GetLibraryItemsPaged(context.Background(), "lib1", 250, 0)
+		require.ErrorContains(t, err, "page mismatch")
+	})
 }

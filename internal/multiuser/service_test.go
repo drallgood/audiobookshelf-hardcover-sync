@@ -90,6 +90,60 @@ func TestProfileMismatchExportsRemainIsolated(t *testing.T) {
 	}
 }
 
+func TestProfileCollectionEnablementPreservesPersistedModes(t *testing.T) {
+	service, db := newStatusLookupService(t)
+	for _, test := range []struct {
+		name                    string
+		persisted               string
+		wantEnabled             bool
+		wantOnly                bool
+		wantNewestFirst         bool
+		wantPersistedEnablement bool
+	}{
+		{
+			name:                    "v4.1.0 normal profile",
+			persisted:               `{"sync_collections":false,"collection_only":false}`,
+			wantPersistedEnablement: false,
+		},
+		{
+			name:                    "existing enabled profile",
+			persisted:               `{"sync_collections":true,"collection_only":false,"collection_newest_first":true}`,
+			wantEnabled:             true,
+			wantNewestFirst:         true,
+			wantPersistedEnablement: true,
+		},
+		{
+			name:        "collection-only profile with disabled flag",
+			persisted:   `{"sync_collections":false,"collection_only":true}`,
+			wantEnabled: true,
+			wantOnly:    true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			profileID := "collection-" + strings.ReplaceAll(test.name, " ", "-")
+			require.NoError(t, service.repository.CreateProfile(
+				profileID, test.name, "http://audiobookshelf.invalid", "abs-token", "hc-token", database.SyncConfigData{},
+			))
+			require.NoError(t, db.Model(&database.SyncProfileConfig{}).
+				Where("profile_id = ?", profileID).
+				Update("sync_config", test.persisted).Error)
+
+			profile, err := service.GetProfile(profileID)
+			require.NoError(t, err)
+			require.NotNil(t, profile)
+			effective := service.createProfileSpecificConfig(profile)
+			require.Equal(t, test.wantEnabled, effective.Sync.Collections.Enabled)
+			require.Equal(t, test.wantOnly, effective.Sync.Collections.Only)
+			require.Equal(t, test.wantNewestFirst, effective.Sync.Collections.NewestFirst)
+			require.Equal(t, test.wantPersistedEnablement, profile.SyncConfig.SyncCollections)
+
+			var stored database.SyncProfileConfig
+			require.NoError(t, db.Where("profile_id = ?", profileID).First(&stored).Error)
+			require.Equal(t, test.persisted, stored.SyncConfig, "runtime defaults must not rewrite persisted API settings")
+		})
+	}
+}
+
 func TestGetSyncRunSnapshotUsesCurrentRunWithoutProfileHydration(t *testing.T) {
 	service, db := newStatusLookupService(t)
 	profileID := "profile-a"

@@ -3383,6 +3383,20 @@ test('profile edit keeps an explicit zero ownership interval and defaults legacy
             };
             app.showEditModal();
             assert.equal(fields.get('edit-ownership-recheck-days').value, expected);
+            assert.equal(fields.get('edit-collection-mode').value, 'off');
+        }
+        const config = {
+            collection_only: true, collection_newest_first: true,
+            collection_targets: [{ library_name: 'Books: Fiction', collection_name: 'Read, then review' }],
+            list_sources: [{ list_id: 42, library_name: 'Books: Fiction', collection_name: 'Reading Queue' }],
+            collection_aliases: { 17: ['1338589016', 'B07T6BQV2L'] }
+        };
+        app.currentEditUser.sync_config = config;
+        app.showEditModal();
+        assert.equal(fields.get('edit-collection-mode').value, 'only');
+        assert.equal(fields.get('edit-collection-newest-first').checked, true);
+        for (const [field, key] of [['targets', 'collection_targets'], ['list-sources', 'list_sources'], ['aliases', 'collection_aliases']]) {
+            assert.deepEqual(JSON.parse(fields.get('edit-collection-' + field).value), config[key]);
         }
     } finally {
         global.document = previousDocument;
@@ -3409,10 +3423,28 @@ test('profile create and update submit the selected ownership interval, includin
                     requests.push(JSON.parse(options.body));
                     return { json: async () => ({ success: true }) };
                 };
-                await app[method]({ target: { id: 'owned', ownership_recheck_days: String(days), reset() {} } });
-                const request = requests.find(body => body.sync_config);
-                assert.equal(request.sync_config.ownership_recheck_days, days);
+                const mode = { 0: 'off', 7: 'only', 30: 'with-progress' }[days];
+                const lists = [{ list_id: 42, library_name: 'Main, Books', collection_name: 'Up: Next' }];
+                const targets = [{ library_name: 'Audiobooks', collection_name: 'Want to Read' }];
+                const aliases = { 17: ['1338589016', 'B07T6BQV2L'] };
+                await app[method]({ target: { id: 'owned', ownership_recheck_days: String(days),
+                    collection_mode: mode, collection_newest_first: 'on', list_sources: JSON.stringify(lists),
+                    collection_targets: days === 0 ? 'Audiobooks:Want to Read' : JSON.stringify(targets),
+                    collection_aliases: JSON.stringify(aliases), reset() {} } });
+                const { sync_config: config } = requests.find(body => body.sync_config);
+                assert.equal(config.ownership_recheck_days, days);
+                assert.equal(config.sync_collections, mode !== 'off');
+                assert.equal(config.collection_only, mode === 'only');
+                assert.equal(config.collection_newest_first, true);
+                assert.deepEqual(config.collection_targets, targets);
+                assert.deepEqual(config.list_sources, lists);
+                assert.deepEqual(config.collection_aliases, aliases);
             }
+            let error;
+            app.showToast = message => { error = message; };
+            global.fetch = () => assert.fail('invalid collection settings submitted a request');
+            await app[method]({ target: { id: 'owned', list_sources: '[invalid]' } });
+            assert.match(error, /valid JSON for manual Hardcover lists/);
         }
     } finally {
         global.FormData = previousFormData;

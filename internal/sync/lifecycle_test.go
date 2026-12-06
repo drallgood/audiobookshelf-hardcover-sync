@@ -7,6 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/collection"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/mismatch"
 	"github.com/stretchr/testify/require"
 )
@@ -226,4 +231,63 @@ func TestNewServiceWithRunIdentityRetainsOpaqueAcceptedRun(t *testing.T) {
 	snapshot = svc.GetSnapshotStatus()
 	require.Equal(t, runID, snapshot.RunID)
 	require.Equal(t, queuedAt.UTC(), snapshot.QueuedAt)
+}
+
+func TestBeginOutcomeRunClearsCollectionSnapshotState(t *testing.T) {
+	svc, _ := createTestService()
+	svc.beginOutcomeRun()
+	svc.runStateMutex.Lock()
+	svc.collectionOnly = true
+	svc.runStateMutex.Unlock()
+	result := &collection.SyncResult{
+		Error: "old collection error",
+		Targets: []collection.TargetResult{{
+			Added: []string{"abs-item"},
+		}},
+	}
+	svc.recordCollectionResult(result, nil)
+	result.Targets[0].Added[0] = "mutated result"
+
+	first := svc.GetSnapshot()
+	require.True(t, first.CollectionOnly)
+	require.Equal(t, "old collection error", first.CollectionError)
+	require.Equal(t, []string{"abs-item"}, first.CollectionResults[0].Added)
+	first.CollectionResults[0].Added[0] = "mutated snapshot"
+	require.Equal(t, []string{"abs-item"}, svc.GetSnapshot().CollectionResults[0].Added)
+
+	svc.beginOutcomeRun()
+	next := svc.GetSnapshot()
+	require.False(t, next.CollectionOnly)
+	require.Nil(t, next.CollectionResults)
+	require.Empty(t, next.CollectionError)
+}
+
+func TestSyncCollectionsCancellationPublishesCanceledCollectionOnlyOutcome(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Sync.Collections.Only = true
+	cfg.Sync.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.Paths.CacheDir = t.TempDir()
+	absClient, err := audiobookshelf.NewClientWithNetworkTrust(
+		"http://127.0.0.1:1", "abs-token", audiobookshelf.NetworkTrustAllowPrivate,
+	)
+	require.NoError(t, err)
+	hcConfig := hardcover.DefaultClientConfig()
+	hcConfig.BaseURL = "http://127.0.0.1:1/graphql"
+	hcClient := hardcover.NewClientWithConfig(hcConfig, "hc-token", logger.Get())
+	svc, err := NewServiceWithRunIdentity(absClient, hcClient, cfg, "collection-run", time.Now().UTC())
+	require.NoError(t, err)
+	svc.SetCollectionService(collection.NewService(absClient, hcClient, cfg, collection.Options{ProfileID: "test"}, logger.Get()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err = svc.SyncCollections(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	snapshot := svc.GetSnapshot()
+	require.Equal(t, string(RunPhaseCanceled), snapshot.State)
+	require.True(t, snapshot.CollectionOnly)
+	require.Equal(t, err.Error(), snapshot.RunError)
+	require.Contains(t, snapshot.CollectionError, "context canceled")
+	require.Empty(t, snapshot.BookOutcomes)
+	require.Zero(t, snapshot.OutcomeCounts.Total())
 }
