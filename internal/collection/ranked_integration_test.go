@@ -244,14 +244,14 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		libraries := append([]audiobookshelf.AudiobookshelfLibrary(nil), f.libraries...)
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]interface{}{"libraries": libraries})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"libraries": libraries})
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/libraries/") && strings.HasSuffix(path, "/items"):
 		libraryID := strings.TrimSuffix(strings.TrimPrefix(path, "/api/libraries/"), "/items")
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		f.mu.Lock()
 		items := append([]models.AudiobookshelfBook{}, f.catalog[libraryID]...)
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"results": items,
 			"total":   len(items),
 			"limit":   250,
@@ -266,7 +266,7 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 				collections = append(collections, *col)
 			}
 			f.mu.Unlock()
-			json.NewEncoder(w).Encode(map[string]interface{}{"collections": collections})
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"collections": collections})
 		case http.MethodPost:
 			var req struct {
 				LibraryID string   `json:"libraryId"`
@@ -287,7 +287,7 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 			f.collections[id] = col
 			f.mutations = append(f.mutations, rankedMutation{Kind: "create", CollectionID: id, LibraryID: req.LibraryID, Name: req.Name, Books: append([]string(nil), req.Books...)})
 			f.mu.Unlock()
-			json.NewEncoder(w).Encode(col)
+			_ = json.NewEncoder(w).Encode(col)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -304,7 +304,7 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 				return
 			}
-			json.NewEncoder(w).Encode(col)
+			_ = json.NewEncoder(w).Encode(col)
 		case r.Method == http.MethodPatch && len(parts) == 1:
 			var req struct {
 				Books []string `json:"books"`
@@ -326,7 +326,7 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 			}
 			f.mutations = append(f.mutations, rankedMutation{Kind: "patch", CollectionID: id, Books: append([]string(nil), req.Books...)})
 			f.mu.Unlock()
-			json.NewEncoder(w).Encode(col)
+			_ = json.NewEncoder(w).Encode(col)
 		case r.Method == http.MethodPost && len(parts) == 3 && parts[1] == "batch" && parts[2] == "add":
 			var req struct {
 				Books []string `json:"books"`
@@ -347,7 +347,7 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 			}
 			f.mutations = append(f.mutations, rankedMutation{Kind: "add", CollectionID: id, Books: append([]string(nil), req.Books...)})
 			f.mu.Unlock()
-			w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodPost && len(parts) == 3 && parts[1] == "batch" && parts[2] == "remove":
 			var req struct {
 				Books []string `json:"books"`
@@ -376,7 +376,7 @@ func (f *rankedFixture) handleABS(w http.ResponseWriter, r *http.Request) {
 			col.Books = kept
 			f.mutations = append(f.mutations, rankedMutation{Kind: "remove", CollectionID: id, Books: append([]string(nil), req.Books...)})
 			f.mu.Unlock()
-			w.Write([]byte(`{}`))
+			_, _ = w.Write([]byte(`{}`))
 		default:
 			http.Error(w, "unsupported collection request", http.StatusNotFound)
 		}
@@ -402,14 +402,14 @@ func (f *rankedFixture) handleHardcover(w http.ResponseWriter, r *http.Request) 
 		f.mu.Lock()
 		userID := f.userID
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": map[string]interface{}{"me": []map[string]interface{}{{"id": userID}}},
 		})
 	case strings.Contains(req.Query, "GetUserBooks"):
 		f.mu.Lock()
 		rows := append([]hardcover.UserBookRow{}, f.userBooks...)
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": map[string]interface{}{"user_books": rows},
 		})
 	case strings.Contains(req.Query, "ListOwnedByUser"):
@@ -421,7 +421,7 @@ func (f *rankedFixture) handleHardcover(w http.ResponseWriter, r *http.Request) 
 		if owned {
 			lists = append(lists, hardcover.ListInfo{ID: listID})
 		}
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": map[string]interface{}{"lists": lists},
 		})
 	case strings.Contains(req.Query, "GetListBooks"):
@@ -437,7 +437,7 @@ func (f *rankedFixture) handleHardcover(w http.ResponseWriter, r *http.Request) 
 		f.mu.Lock()
 		rows := append([]hardcover.ListBook{}, f.listBooks[listID]...)
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": map[string]interface{}{"list_books": rows},
 		})
 
@@ -445,7 +445,7 @@ func (f *rankedFixture) handleHardcover(w http.ResponseWriter, r *http.Request) 
 		f.mu.Lock()
 		f.unhandledQueries = append(f.unhandledQueries, req.Query)
 		f.mu.Unlock()
-		json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"data": map[string]interface{}{}})
 	}
 }
 
@@ -1061,6 +1061,9 @@ func TestRankedListHTTPFixture_UnselectedEditionsResolveRealRecordings(t *testin
 	// The list query must carry bounded, format-filtered, deterministic edition
 	// evidence inside the existing list_books request.
 	query, requests := f.listQuerySnapshot()
+	if query != "" {
+		t.Fatal("unexpected list query before sync")
+	}
 	if requests != 0 {
 		t.Fatalf("expected no list query before sync, got %d", requests)
 	}

@@ -447,6 +447,35 @@ func (s *MultiUserService) UpdateProfileConfig(profileID, audiobookshelfURL, aud
 	return nil
 }
 
+// collectionProfileActive reports whether a profile still manages collections.
+// Missing profiles are inactive so their stale claims can be replaced; lookup
+// failures fail closed.
+func (s *MultiUserService) collectionProfileActive(profileID string) bool {
+	if s.repository == nil {
+		return true
+	}
+	cfg, err := s.repository.GetProfileSyncConfig(profileID)
+	if err != nil {
+		if _, metadataErr := s.repository.GetProfileMetadata(profileID); metadataErr != nil {
+			return false
+		}
+		return true
+	}
+	if !cfg.SyncCollections && !cfg.CollectionOnly {
+		return false
+	}
+	return len(cfg.CollectionTargets) > 0 || len(cfg.ListSources) > 0
+}
+
+func (s *MultiUserService) releaseCollectionClaims(profileID string) {
+	if s.globalConfig == nil || s.globalConfig.Paths.DataDir == "" {
+		return
+	}
+	if err := collection.ReleaseClaims(s.globalConfig.Paths.DataDir, profileID); err != nil && s.logger != nil {
+		s.logger.Warn("Failed to release collection claims", map[string]interface{}{"profileID": profileID, "error": err.Error()})
+	}
+}
+
 // ProfileAudnexusRegion returns the Audnex region preference that sync, edition
 // drafts, and edition creation use for a profile. A profile's own region wins;
 // without one, it falls back to the legacy global
@@ -534,6 +563,7 @@ func (s *MultiUserService) DeleteProfile(profileID string) error {
 	delete(s.deletingProfiles, profileID)
 	s.deletedProfiles[profileID] = struct{}{}
 	s.admissionMutex.Unlock()
+	s.releaseCollectionClaims(profileID)
 	return nil
 }
 
@@ -1433,7 +1463,8 @@ func (s *MultiUserService) performSync(ctx context.Context, profileID string, pr
 	// Wire collection service if enabled
 	if config.Sync.Collections.Enabled {
 		collSvc := collection.NewService(absClient, hcClient, config, collection.Options{
-			ProfileID: profileID,
+			ProfileID:     profileID,
+			ProfileActive: s.collectionProfileActive,
 		}, s.logger)
 		syncService.SetCollectionService(collSvc)
 	}

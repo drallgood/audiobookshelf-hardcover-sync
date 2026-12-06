@@ -1133,7 +1133,7 @@ components:
 
     CollectionTargetResult:
       type: object
-      required: [target_key, library_id, collection_id, added, removed, held, unresolved, unmatched, dry_run]
+      required: [target_key, library_id, collection_id, added, removed, held, unmatched, dry_run]
       properties:
         target_key:
           type: string
@@ -1155,9 +1155,6 @@ components:
         held:
           type: integer
           description: Unbound members held for review.
-        unresolved:
-          type: integer
-          description: Wanted books with no match.
         unmatched:
           type: integer
           description: Wanted books with no eligible item.

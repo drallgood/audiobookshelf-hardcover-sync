@@ -18,6 +18,10 @@ import (
 // Options configures collection service construction.
 type Options struct {
 	ProfileID string
+	// ProfileActive reports whether another profile still manages collections.
+	// A claim from an inactive profile is treated as stale and can be replaced.
+	// When nil, every existing claim is treated as active (fail closed).
+	ProfileActive func(profileID string) bool
 }
 
 // Service orchestrates the collection mirror.
@@ -28,17 +32,19 @@ type Service struct {
 	state          *state.State
 	log            *logger.Logger
 	profileID      string
+	profileActive  func(profileID string) bool
 	saveCheckpoint func() error
 }
 
 // NewService creates a new collection service.
 func NewService(absClient *audiobookshelf.Client, hcClient *hardcover.Client, cfg *config.Config, opts Options, log *logger.Logger) *Service {
 	return &Service{
-		absClient: absClient,
-		hcClient:  hcClient,
-		config:    cfg,
-		log:       log,
-		profileID: opts.ProfileID,
+		absClient:     absClient,
+		hcClient:      hcClient,
+		config:        cfg,
+		log:           log,
+		profileID:     opts.ProfileID,
+		profileActive: opts.ProfileActive,
 	}
 }
 

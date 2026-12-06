@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,28 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMergeValuesMapReplacement(t *testing.T) {
+	type nested struct {
+		Aliases map[string][]string
+	}
+	type sample struct {
+		Aliases map[string][]string
+		Nested  nested
+	}
+	dst := sample{
+		Aliases: map[string][]string{"1": {"old"}},
+		Nested:  nested{Aliases: map[string][]string{"1": {"old"}}},
+	}
+	mergeValues(reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&sample{}).Elem())
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Aliases)
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Nested.Aliases)
+
+	src := sample{Aliases: map[string][]string{"2": {"new"}}}
+	mergeValues(reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&src).Elem())
+	assert.Equal(t, src.Aliases, dst.Aliases)
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Nested.Aliases, "empty source keeps the nested map")
+}
 
 func TestLoadConfigFromFile(t *testing.T) {
 	t.Setenv("AUDIOBOOKSHELF_URL", "")

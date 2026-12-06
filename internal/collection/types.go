@@ -9,7 +9,6 @@ type TargetResult struct {
 	Removed      []string         `json:"removed"`
 	OrderedIDs   []string         `json:"ordered_ids,omitempty"`
 	Held         int              `json:"held"`
-	Unresolved   int              `json:"unresolved"`
 	Unmatched    int              `json:"unmatched"`
 	Ambiguous    []AmbiguousEntry `json:"ambiguous,omitempty"`
 	DryRun       bool             `json:"dry_run"`

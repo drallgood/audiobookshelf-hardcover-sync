@@ -27,7 +27,7 @@ func newRepositoryWithEncryptionForTest(t *testing.T) *Repository {
 func TestMigrateFromSingleUserConfigCarriesAudnexusRegion(t *testing.T) {
 	t.Setenv("SYNC_OWNERSHIP_RECHECK_DAYS", "")
 	t.Setenv("SYNC_COLLECTIONS", "")
-	t.Setenv("SYNC_COLLECTION_ONLY", "")
+	t.Setenv("SYNC_COLLECTIONS_ONLY", "")
 	t.Setenv("SYNC_COLLECTIONS_NEWEST_FIRST", "")
 	repo := newRepositoryWithEncryptionForTest(t)
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -61,7 +61,7 @@ sync:
 
 func TestMigrateFromSingleUserConfigInfersCollectionEnablementForOnlyMode(t *testing.T) {
 	t.Setenv("SYNC_COLLECTIONS", "")
-	t.Setenv("SYNC_COLLECTION_ONLY", "")
+	t.Setenv("SYNC_COLLECTIONS_ONLY", "")
 	t.Setenv("SYNC_COLLECTIONS_NEWEST_FIRST", "")
 	repo := newRepositoryWithEncryptionForTest(t)
 	configPath := filepath.Join(t.TempDir(), "config.yaml")

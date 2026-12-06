@@ -302,6 +302,11 @@ func RunOneTimeSync(flags *configFlags) {
 	})
 
 	// Wire collection service if enabled or collection-only mode is selected.
+	if !collectionSyncEnabled(cfg) && cfg.Paths.DataDir != "" {
+		if err := collection.ReleaseClaims(cfg.Paths.DataDir, "cli"); err != nil {
+			log.Warn("Failed to release CLI collection claims", map[string]interface{}{"error": err.Error()})
+		}
+	}
 	if collectionSyncEnabled(cfg) {
 		collSvc := collection.NewService(audiobookshelfClient, hardcoverClient, cfg, collection.Options{
 			ProfileID: "cli",

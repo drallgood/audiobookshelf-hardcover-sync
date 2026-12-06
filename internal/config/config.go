@@ -95,7 +95,7 @@ type Config struct {
 			// Enabled turns on collection sync (default: false)
 			Enabled bool `yaml:"enabled" env:"SYNC_COLLECTIONS"`
 			// Only bypasses progress sync and enables collection sync
-			Only bool `yaml:"only" env:"SYNC_COLLECTION_ONLY"`
+			Only bool `yaml:"only" env:"SYNC_COLLECTIONS_ONLY"`
 			// NewestFirst orders positively bound wanted members by descending
 			// date_added (descending row ID tie-break). Default false keeps
 			// retained-order behavior.
@@ -851,7 +851,7 @@ func loadFromEnv(cfg *Config) {
 			cfg.Sync.Collections.Enabled = b
 		}
 	}
-	if collectionOnly := os.Getenv("SYNC_COLLECTION_ONLY"); collectionOnly != "" {
+	if collectionOnly := os.Getenv("SYNC_COLLECTIONS_ONLY"); collectionOnly != "" {
 		if b, err := strconv.ParseBool(collectionOnly); err == nil {
 			cfg.Sync.Collections.Only = b
 		}
@@ -901,6 +901,7 @@ func mergeConfigs(dst, src *Config) {
 // - Strings/Floats/Ints: copy only when src is non-zero
 // - Bools: always copy (false is a valid explicit value in config)
 // - Slices: copy only when src is non-empty
+// - Maps: copy only when src is non-empty (non-empty replaces, never merges)
 // - Structs: recurse into fields
 func mergeValues(dst, src reflect.Value) {
 	if !dst.CanSet() {

@@ -1813,7 +1813,6 @@ class SyncProfileApp {
             const removed = (target.removed || []).length;
             const reordered = (target.ordered_ids || []).length > 0;
             const held = target.held || 0;
-            const unresolved = target.unresolved || 0;
             const unmatched = target.unmatched || 0;
             const targetError = target.error || '';
             html += `<div class="collection-target" style="margin:0.5rem 0;padding:0.5rem;border:1px solid var(--border);border-radius:4px;">`;
@@ -1823,10 +1822,9 @@ class SyncProfileApp {
             if (added) html += `<span class="stat" style="margin-right:0.5rem;">+${added} added</span>`;
             if (removed) html += `<span class="stat" style="margin-right:0.5rem;">−${removed} removed</span>`;
             if (held) html += `<span class="stat" style="margin-right:0.5rem;">${held} held</span>`;
-            if (unresolved) html += `<span class="stat" style="margin-right:0.5rem;">${unresolved} unresolved</span>`;
             if (unmatched) html += `<span class="stat" style="margin-right:0.5rem;">${unmatched} unmatched</span>`;
             if (reordered && !targetError) html += `<span class="stat" style="margin-right:0.5rem;">${target.dry_run ? 'would update order' : 'order updated'}</span>`;
-            if (!added && !removed && !reordered && !held && !unresolved && !unmatched && !targetError) html += '<span class="stat">no changes</span>';
+            if (!added && !removed && !reordered && !held && !unmatched && !targetError) html += '<span class="stat">no changes</span>';
             html += '</div>';
             if (targetError) {
                 html += `<div class="status-message status-error" style="margin-top:0.25rem;">${this.escapeHtml(targetError)}</div>`;

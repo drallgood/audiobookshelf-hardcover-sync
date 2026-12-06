@@ -2,6 +2,7 @@ package collection
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,6 +23,67 @@ func testConfig() *config.Config {
 		{LibraryName: "Audiobooks", CollectionName: "Want to Read"},
 	}
 	return cfg
+}
+
+func TestCollectionClaimFromInactiveProfileCanBeReplaced(t *testing.T) {
+	f := newRankedFixture(t)
+	cfg := testConfig()
+	old, _ := f.newService(cfg)
+	target := resolvedTarget{LibraryID: "lib-1", CollectionID: "col-1", LibraryName: "Audiobooks", CollectionName: "Want to Read"}
+	if err := old.claimTargets([]resolvedTarget{target}, 42, false); err != nil {
+		t.Fatalf("record old claim: %v", err)
+	}
+	active := NewService(f.absClient, f.hcClient, cfg, Options{
+		ProfileID: "new", ProfileActive: func(string) bool { return true },
+	}, testLogger())
+	if err := active.claimTargets([]resolvedTarget{target}, 42, false); err == nil {
+		t.Fatal("active profile claim was not protected")
+	}
+	inactive := NewService(f.absClient, f.hcClient, cfg, Options{
+		ProfileID: "new", ProfileActive: func(id string) bool { return id != "test" },
+	}, testLogger())
+	if err := inactive.claimTargets([]resolvedTarget{target}, 42, false); err != nil {
+		t.Fatalf("inactive claim was not replaceable: %v", err)
+	}
+	claims, err := state.LoadState(filepath.Join(cfg.Paths.DataDir, "collection-ownership.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := claims.GetCollectionBoundTargets()
+	if len(got) != 1 || got[0].ProfileID != "new" {
+		t.Fatalf("stale claim survived takeover: %+v", got)
+	}
+}
+
+func TestCollectionClaimsReleaseWhenTargetsCleared(t *testing.T) {
+	f := newRankedFixture(t)
+	cfg := testConfig()
+	svc, _ := f.newService(cfg)
+	target := resolvedTarget{LibraryID: "lib-1", CollectionID: "col-1", LibraryName: "Audiobooks", CollectionName: "Want to Read"}
+	if err := svc.claimTargets([]resolvedTarget{target}, 42, false); err != nil {
+		t.Fatalf("claim target: %v", err)
+	}
+	registry := filepath.Join(cfg.Paths.DataDir, "collection-ownership.json")
+	claims, err := state.LoadState(registry)
+	if err != nil || len(claims.GetCollectionBoundTargets()) != 1 {
+		t.Fatalf("claim not recorded: %v", err)
+	}
+	if err := svc.claimTargets([]resolvedTarget{target}, 42, true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := state.LoadState(registry); len(got.GetCollectionBoundTargets()) != 1 {
+		t.Fatal("dry run released a claim")
+	}
+	if err := svc.claimTargets(nil, 42, false); err != nil {
+		t.Fatalf("release claims: %v", err)
+	}
+	if got, _ := state.LoadState(registry); len(got.GetCollectionBoundTargets()) != 0 {
+		t.Fatal("cleared targets retained a claim")
+	}
+	other := NewService(f.absClient, f.hcClient, cfg, Options{ProfileID: "other"}, testLogger())
+	if err := other.claimTargets([]resolvedTarget{target}, 42, false); err != nil {
+		t.Fatalf("released destination was not claimable: %v", err)
+	}
 }
 
 func TestCollectionDryRunDoesNotClaimOrWrite(t *testing.T) {

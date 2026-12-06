@@ -352,6 +352,12 @@ under **Verified ASIN aliases**. The profile API exposes the same settings as
 Run in dry-run mode first. Open **View Details**, then **Collection Sync**, to
 check the proposed changes before allowing writes. Use one writer per collection.
 
+Deleting a profile, turning collection sync off, or clearing all of its targets
+releases that profile's reservations. A one-time CLI sync uses the fixed profile
+ID `cli`, so it cannot co-manage a collection with a web profile. If a profile
+was removed outside the app, delete its entry from
+`<data_dir>/collection-ownership.json` and restart the service.
+
 Synced and already-current books show a plain `Match method:` label:
 
 | Label | Meaning |
