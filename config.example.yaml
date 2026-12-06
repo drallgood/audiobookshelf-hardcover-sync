@@ -96,6 +96,22 @@ sync:
     # Exclude these libraries (empty = none)
     exclude: []
 
+  # Mirror Hardcover lists to Audiobookshelf manual collections
+  collections:
+    # Enable collection sync (default: false)
+    enabled: false
+    # Bypass progress sync and run only collection sync
+    only: false
+    # Sort matched Want to Read books by most recent Hardcover addition
+    newest_first: false
+    # Want to Read targets, each with library_name and collection_name
+    targets: []
+    # Custom lists, each with list_id, library_name, and collection_name
+    # These follow the order saved in Hardcover.
+    list_sources: []
+    # Verified ASIN aliases: Hardcover book ID → [source ASIN, target ASIN]
+    aliases: {}
+
 # Application settings (deprecated - use 'sync' section above)
 app:
   # Deprecated: These settings are moved to the 'sync' section and will be removed in a future version

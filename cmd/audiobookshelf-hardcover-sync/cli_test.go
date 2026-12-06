@@ -8,7 +8,32 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 )
+
+func TestCollectionSyncEnabledForCollectionOnlyMode(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		enabled bool
+		only    bool
+		want    bool
+	}{
+		{name: "disabled normal sync", want: false},
+		{name: "enabled profile", enabled: true, want: true},
+		{name: "collection-only implies enabled", only: true, want: true},
+		{name: "enabled collection-only", enabled: true, only: true, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Sync.Collections.Enabled = test.enabled
+			cfg.Sync.Collections.Only = test.only
+			if got := collectionSyncEnabled(cfg); got != test.want {
+				t.Fatalf("collectionSyncEnabled() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
 
 func TestRunOneTimeSyncHonorsPublicOnlyNetworkTrust(t *testing.T) {
 	const childEnv = "RUN_ONCE_SYNC_PUBLIC_ONLY_TEST_CHILD"

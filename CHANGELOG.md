@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Hardcover collection mirror**: Optionally sync Hardcover Want to Read and manual lists into Audiobookshelf collections. The mirror matches audiobooks already in the library and can run without updating reading progress.
+
 ## [v4.1.0] - 2026-12-05
 
 ### Security

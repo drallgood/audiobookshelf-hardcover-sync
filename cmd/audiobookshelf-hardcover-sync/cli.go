@@ -9,6 +9,7 @@ import (
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/collection"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/sync"
@@ -165,7 +166,11 @@ func setEnvFromFlag(value, envVar string) {
 	}
 }
 
-// runOneTimeSync performs a single sync operation and exits
+// collectionSyncEnabled reports whether the collection service must be attached.
+func collectionSyncEnabled(cfg *config.Config) bool {
+	return cfg.Sync.Collections.Enabled || cfg.Sync.Collections.Only
+}
+
 // RunOneTimeSync performs a one-time sync operation with the given flags
 func RunOneTimeSync(flags *configFlags) {
 	// Initialize logger with debug level for one-time sync
@@ -296,6 +301,14 @@ func RunOneTimeSync(flags *configFlags) {
 		"dry_run": cfg.Sync.DryRun,
 	})
 
+	// Wire collection service if enabled or collection-only mode is selected.
+	if collectionSyncEnabled(cfg) {
+		collSvc := collection.NewService(audiobookshelfClient, hardcoverClient, cfg, collection.Options{
+			ProfileID: "cli",
+		}, log)
+		syncService.SetCollectionService(collSvc)
+	}
+
 	// Create a context with timeout and cancellation
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
@@ -324,7 +337,11 @@ func RunOneTimeSync(flags *configFlags) {
 	log.Debug("Initiating sync service...", map[string]interface{}{
 		"client_type": "sync",
 	})
-	err = syncService.Sync(ctx)
+	if cfg.Sync.Collections.Only {
+		err = syncService.SyncCollections(ctx)
+	} else {
+		err = syncService.Sync(ctx)
+	}
 
 	// Log completion
 	duration := time.Since(startTime)

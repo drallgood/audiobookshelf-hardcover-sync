@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -463,6 +464,237 @@ func (c *Client) GetUserProgress(ctx context.Context) (*models.AudiobookshelfUse
 	})
 
 	return &progress, nil
+}
+
+// Collection represents a manual collection in Audiobookshelf.
+type Collection struct {
+	ID        string           `json:"id"`
+	Name      string           `json:"name"`
+	LibraryID string           `json:"libraryId"`
+	Books     []CollectionBook `json:"books"`
+}
+
+// CollectionBook is a book reference within a collection.
+type CollectionBook struct {
+	ID string `json:"id"`
+}
+
+// LibraryItemsResponse is a validated paginated library items response.
+// Express echoes query values, and some Audiobookshelf versions serialize the
+// limit and page as JSON strings, so flexibleInt accepts either form.
+type LibraryItemsResponse struct {
+	Results []models.AudiobookshelfBook `json:"results"`
+	Total   int                         `json:"total"`
+	Limit   flexibleInt                 `json:"limit"`
+	Page    flexibleInt                 `json:"page"`
+}
+
+type flexibleInt int
+
+func (n *flexibleInt) UnmarshalJSON(data []byte) error {
+	value := strings.Trim(strings.TrimSpace(string(data)), `"`)
+	if value == "" || value == "null" {
+		*n = 0
+		return nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return fmt.Errorf("invalid integer %q", value)
+	}
+	*n = flexibleInt(parsed)
+	return nil
+}
+
+// maxCollectionErrorBody bounds the response text quoted in a transport error.
+const maxCollectionErrorBody = 4 << 10
+
+// doCollectionRequest performs one Audiobookshelf HTTP request and decodes the
+// JSON response. A nil result drains the body for status-only endpoints.
+func (c *Client) doCollectionRequest(ctx context.Context, method, endpoint string, request, result any) error {
+	var body io.Reader
+	if request != nil {
+		encoded, err := json.Marshal(request)
+		if err != nil {
+			return fmt.Errorf("failed to marshal request: %w", err)
+		}
+		body = bytes.NewReader(encoded)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+apiPath+endpoint, body)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Accept", "application/json")
+	if request != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxCollectionErrorBody))
+		if len(respBody) == 0 {
+			return fmt.Errorf("unexpected status code %d", resp.StatusCode)
+		}
+		return fmt.Errorf("unexpected status code %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	if result == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
+		return fmt.Errorf("failed to decode response: %w", err)
+	}
+	return nil
+}
+
+// batchCollectionBooks adds or removes books through the shared collection
+// batch endpoints.
+func (c *Client) batchCollectionBooks(ctx context.Context, collectionID, action string, bookIDs []string) error {
+	if collectionID == "" {
+		return fmt.Errorf("collection ID is required")
+	}
+	endpoint := fmt.Sprintf("/collections/%s/batch/%s", url.PathEscape(collectionID), action)
+	log := c.logger.With(map[string]interface{}{"endpoint": endpoint})
+
+	if err := c.doCollectionRequest(ctx, http.MethodPost, endpoint, map[string][]string{"books": bookIDs}, nil); err != nil {
+		return err
+	}
+
+	log.Debug("Batch updated collection", map[string]interface{}{
+		"collection": collectionID, "action": action, "count": len(bookIDs),
+	})
+	return nil
+}
+
+// GetCollections fetches all collections from Audiobookshelf.
+func (c *Client) GetCollections(ctx context.Context) ([]Collection, error) {
+	const endpoint = "/collections"
+	log := c.logger.With(map[string]interface{}{"endpoint": endpoint})
+
+	var result struct {
+		Collections []Collection `json:"collections"`
+	}
+	if err := c.doCollectionRequest(ctx, http.MethodGet, endpoint, nil, &result); err != nil {
+		return nil, err
+	}
+	if result.Collections == nil {
+		return nil, fmt.Errorf("malformed collections response: missing collections array")
+	}
+
+	log.Debug("Fetched collections", map[string]interface{}{"count": len(result.Collections)})
+	return result.Collections, nil
+}
+
+// GetCollection fetches a single collection with its books by ID.
+func (c *Client) GetCollection(ctx context.Context, collectionID string) (*Collection, error) {
+	if collectionID == "" {
+		return nil, fmt.Errorf("collection ID is required")
+	}
+	endpoint := "/collections/" + url.PathEscape(collectionID)
+	log := c.logger.With(map[string]interface{}{"endpoint": endpoint})
+
+	var collection Collection
+	if err := c.doCollectionRequest(ctx, http.MethodGet, endpoint, nil, &collection); err != nil {
+		return nil, err
+	}
+	if collection.ID == "" {
+		return nil, fmt.Errorf("collection %q returned without an ID", collectionID)
+	}
+	if collection.Books == nil {
+		return nil, fmt.Errorf("malformed collection response: missing books array")
+	}
+
+	log.Debug("Fetched collection", map[string]interface{}{"id": collection.ID, "books": len(collection.Books)})
+	return &collection, nil
+}
+
+// CreateCollection creates a new manual collection in the given library,
+// optionally seeded with the given book IDs in order.
+func (c *Client) CreateCollection(ctx context.Context, libraryID, name string, bookIDs []string) (*Collection, error) {
+	const endpoint = "/collections"
+	log := c.logger.With(map[string]interface{}{"endpoint": endpoint})
+
+	if bookIDs == nil {
+		bookIDs = []string{}
+	}
+	request := map[string]interface{}{"libraryId": libraryID, "name": name, "books": bookIDs}
+
+	var collection Collection
+	if err := c.doCollectionRequest(ctx, http.MethodPost, endpoint, request, &collection); err != nil {
+		return nil, err
+	}
+
+	log.Debug("Created collection", map[string]interface{}{"id": collection.ID, "name": name})
+	return &collection, nil
+}
+
+// BatchAddToCollection adds books to a collection.
+func (c *Client) BatchAddToCollection(ctx context.Context, collectionID string, bookIDs []string) error {
+	return c.batchCollectionBooks(ctx, collectionID, "add", bookIDs)
+}
+
+// BatchRemoveFromCollection removes books from a collection.
+func (c *Client) BatchRemoveFromCollection(ctx context.Context, collectionID string, bookIDs []string) error {
+	return c.batchCollectionBooks(ctx, collectionID, "remove", bookIDs)
+}
+
+// ReorderCollection replaces the full member list with the given IDs in order.
+func (c *Client) ReorderCollection(ctx context.Context, collectionID string, bookIDs []string) error {
+	if collectionID == "" {
+		return fmt.Errorf("collection ID is required")
+	}
+	endpoint := "/collections/" + url.PathEscape(collectionID)
+	log := c.logger.With(map[string]interface{}{"endpoint": endpoint})
+
+	request := map[string][]string{"books": bookIDs}
+	if err := c.doCollectionRequest(ctx, http.MethodPatch, endpoint, request, nil); err != nil {
+		return err
+	}
+
+	log.Debug("Reordered collection", map[string]interface{}{"collection": collectionID, "count": len(bookIDs)})
+	return nil
+}
+
+// GetLibraryItemsPaged fetches one page of library items with expanded
+// metadata. It is the read-only catalog path: progress is not requested.
+// A short or empty page is returned as-is; callers must compare the declared
+// total rather than treating it as the end of the library.
+func (c *Client) GetLibraryItemsPaged(ctx context.Context, libraryID string, limit, page int) (*LibraryItemsResponse, error) {
+	if libraryID == "" {
+		return nil, fmt.Errorf("library ID is required")
+	}
+	endpoint := fmt.Sprintf("/libraries/%s/items?minified=0&limit=%d&page=%d",
+		url.PathEscape(libraryID), limit, page)
+	log := c.logger.With(map[string]interface{}{"endpoint": endpoint})
+
+	var result LibraryItemsResponse
+	if err := c.doCollectionRequest(ctx, http.MethodGet, endpoint, nil, &result); err != nil {
+		return nil, err
+	}
+
+	// A missing/null results array is malformed; an empty array is a legitimate
+	// empty page that callers must compare against Total.
+	if result.Results == nil {
+		return nil, fmt.Errorf("malformed library items response: missing results array")
+	}
+	if result.Total < 0 {
+		return nil, fmt.Errorf("invalid total %d in library items response", result.Total)
+	}
+	if int(result.Page) != page {
+		return nil, fmt.Errorf("page mismatch: requested %d, got %d", page, int(result.Page))
+	}
+
+	log.Debug("Fetched paged library items", map[string]interface{}{
+		"library": libraryID, "count": len(result.Results), "total": result.Total, "page": page,
+	})
+	return &result, nil
 }
 
 // GetListeningSessions fetches recent listening sessions from Audiobookshelf
