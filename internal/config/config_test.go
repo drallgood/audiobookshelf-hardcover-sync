@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,12 +13,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestMergeValuesMapReplacement(t *testing.T) {
+	type nested struct {
+		Aliases map[string][]string
+	}
+	type sample struct {
+		Aliases map[string][]string
+		Nested  nested
+	}
+	dst := sample{
+		Aliases: map[string][]string{"1": {"old"}},
+		Nested:  nested{Aliases: map[string][]string{"1": {"old"}}},
+	}
+	mergeValues(reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&sample{}).Elem())
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Aliases)
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Nested.Aliases)
+
+	src := sample{Aliases: map[string][]string{"2": {"new"}}}
+	mergeValues(reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&src).Elem())
+	assert.Equal(t, src.Aliases, dst.Aliases)
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Nested.Aliases, "empty source keeps the nested map")
+}
+
 func TestLoadConfigFromFile(t *testing.T) {
 	t.Setenv("AUDIOBOOKSHELF_URL", "")
 	t.Setenv("AUDIOBOOKSHELF_TOKEN", "")
 	t.Setenv("HARDCOVER_TOKEN", "")
 	t.Setenv("PORT", "")
 	t.Setenv("SYNC_INTERVAL", "")
+	t.Setenv("SYNC_SYNC_INTERVAL", "")
 	t.Setenv("CACHE_DIR", "")
 	require.NoError(t, os.Unsetenv("CACHE_DIR"))
 
@@ -43,6 +67,27 @@ hardcover:
 	assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
 	assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
 	assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
+}
+
+func TestLoadSyncIntervalFromEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name, legacy, canonical string
+		want                    time.Duration
+	}{
+		{name: "legacy alias", legacy: "2h", want: 2 * time.Hour},
+		{name: "canonical name", canonical: "30m", want: 30 * time.Minute},
+		{name: "canonical name takes precedence", legacy: "2h", canonical: "30m", want: 30 * time.Minute},
+		{name: "invalid canonical value", legacy: "2h", canonical: "invalid", want: 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SYNC_INTERVAL", tc.legacy)
+			t.Setenv("SYNC_SYNC_INTERVAL", tc.canonical)
+
+			cfg, err := LoadForTool("")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.Sync.SyncInterval)
+		})
+	}
 }
 
 func TestValidateRequiresOnlyAudiobookshelfURL(t *testing.T) {

@@ -34,3 +34,11 @@ func TestSyncConfigRejectsNullOwnershipRecheckDays(t *testing.T) {
 		`sync config field "ownership_recheck_days" cannot be null`,
 	)
 }
+
+func TestSyncConfigRejectsNullCollectionNewestFirst(t *testing.T) {
+	var syncConfig SyncConfigData
+	require.ErrorContains(t,
+		json.Unmarshal([]byte(`{"collection_newest_first":null}`), &syncConfig),
+		`sync config field "collection_newest_first" cannot be null`,
+	)
+}

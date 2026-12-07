@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Hardcover collection mirror**: Optionally sync Hardcover Want to Read and manual lists into Audiobookshelf collections. The mirror matches audiobooks already in the library and can run without updating reading progress.
+
 ### Security
 
 - **The web UI is now always reachable**: since the server always runs and authentication is disabled by default, deployments that previously ran headless now expose the profile API/UI on `server.port`. A startup warning is logged while authentication is disabled; enable `authentication.enabled` or restrict network access before exposing the port. See the migration guide.
@@ -15,9 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The web UI is always enabled**: headless/single-user mode is removed. The `server.enable_web_ui` config key and `ENABLE_WEB_UI` environment variable are gone (ignored if present), and startup now requires only `AUDIOBOOKSHELF_URL` — Audiobookshelf and Hardcover tokens are configured per profile in the web UI, or carried in from `config.yaml` by the automatic migration. `--server-only` still runs the web UI without the periodic sync scheduler.
 
-### Fixed
+### Deprecated
 
-- Removed the ineffective per-profile Sync Interval setting. Automatic syncs still use the global `sync.sync_interval` setting. (#214)
+- The per-profile `sync_interval` API field is deprecated and intended for removal in a future release. The web UI no longer shows it, and automatic syncs use only the global `sync.sync_interval` setting. For backward compatibility during deprecation, the API still accepts, stores, and returns client-supplied profile values. (#214)
 
 ### Removed
 

@@ -25,6 +25,20 @@ const (
 	MaxOwnershipRecheckDays = 106751
 )
 
+// CollectionTarget specifies a library/collection name pair for collection mirroring.
+type CollectionTarget struct {
+	LibraryName    string `yaml:"library_name" json:"library_name"`
+	CollectionName string `yaml:"collection_name" json:"collection_name"`
+}
+
+// CollectionListSource specifies a Hardcover manual list to mirror into a
+// target collection. ListID is the Hardcover list ID (owner-scoped).
+type CollectionListSource struct {
+	ListID         int    `yaml:"list_id" json:"list_id"`
+	LibraryName    string `yaml:"library_name" json:"library_name"`
+	CollectionName string `yaml:"collection_name" json:"collection_name"`
+}
+
 // Config holds all configuration for the application
 type Config struct {
 	// Server configuration
@@ -70,6 +84,24 @@ type Config struct {
 		IncludeEbooks bool `yaml:"include_ebooks" env:"SYNC_INCLUDE_EBOOKS"`
 		// PreserveDNF controls whether books marked as DNF in Hardcover should be protected from sync updates
 		PreserveDNF bool `yaml:"preserve_dnf" env:"SYNC_PRESERVE_DNF"`
+		// Collections configuration for Want to Read collection mirroring
+		Collections struct {
+			// Enabled turns on collection sync (default: false)
+			Enabled bool `yaml:"enabled" env:"SYNC_COLLECTIONS"`
+			// Only bypasses progress sync and enables collection sync
+			Only bool `yaml:"only" env:"SYNC_COLLECTIONS_ONLY"`
+			// NewestFirst orders positively bound wanted members by descending
+			// date_added (descending row ID tie-break). Default false keeps
+			// retained-order behavior.
+			NewestFirst bool `yaml:"newest_first" env:"SYNC_COLLECTIONS_NEWEST_FIRST"`
+			// Targets specifies library/collection name pairs to mirror
+			Targets []CollectionTarget `yaml:"targets"`
+			// ListSources specifies additional Hardcover manual lists to mirror.
+			// Each source maps a Hardcover list ID to a target library/collection.
+			ListSources []CollectionListSource `yaml:"list_sources"`
+			// Aliases maps Hardcover book ID to source/target ASIN pairs
+			Aliases map[string][]string `yaml:"aliases"`
+		} `yaml:"collections"`
 	} `yaml:"sync"`
 
 	// Rate limiting configuration
@@ -692,8 +724,8 @@ func loadFromEnv(cfg *Config) {
 	if logFormat := os.Getenv("LOG_FORMAT"); logFormat != "" {
 		cfg.Logging.Format = logFormat
 	}
-	if syncInterval := os.Getenv("SYNC_INTERVAL"); syncInterval != "" {
-		if d, err := time.ParseDuration(syncInterval); err == nil {
+	for _, key := range []string{"SYNC_INTERVAL", "SYNC_SYNC_INTERVAL"} {
+		if d, err := time.ParseDuration(os.Getenv(key)); err == nil {
 			cfg.Sync.SyncInterval = d
 		}
 	}
@@ -772,6 +804,23 @@ func loadFromEnv(cfg *Config) {
 		cfg.Sync.Libraries.Exclude = parseCommaSeparatedList(librariesExclude)
 	}
 
+	// Collection sync
+	if collections := os.Getenv("SYNC_COLLECTIONS"); collections != "" {
+		if b, err := strconv.ParseBool(collections); err == nil {
+			cfg.Sync.Collections.Enabled = b
+		}
+	}
+	if collectionOnly := os.Getenv("SYNC_COLLECTIONS_ONLY"); collectionOnly != "" {
+		if b, err := strconv.ParseBool(collectionOnly); err == nil {
+			cfg.Sync.Collections.Only = b
+		}
+	}
+	if newestFirst := os.Getenv("SYNC_COLLECTIONS_NEWEST_FIRST"); newestFirst != "" {
+		if b, err := strconv.ParseBool(newestFirst); err == nil {
+			cfg.Sync.Collections.NewestFirst = b
+		}
+	}
+
 	// File paths
 	cfg.Paths.CacheDir = getEnv("CACHE_DIR", cfg.Paths.CacheDir)
 	cfg.Paths.MismatchOutputDir = getEnv("MISMATCH_OUTPUT_DIR", cfg.Paths.MismatchOutputDir)
@@ -811,6 +860,7 @@ func mergeConfigs(dst, src *Config) {
 // - Strings/Floats/Ints: copy only when src is non-zero
 // - Bools: always copy (false is a valid explicit value in config)
 // - Slices: copy only when src is non-empty
+// - Maps: copy only when src is non-empty (non-empty replaces, never merges)
 // - Structs: recurse into fields
 func mergeValues(dst, src reflect.Value) {
 	if !dst.CanSet() {
@@ -847,6 +897,10 @@ func mergeValues(dst, src reflect.Value) {
 		// Always set boolean values from config (explicit false is valid)
 		dst.SetBool(src.Bool())
 	case reflect.Slice:
+		if src.Len() > 0 {
+			dst.Set(src)
+		}
+	case reflect.Map:
 		if src.Len() > 0 {
 			dst.Set(src)
 		}

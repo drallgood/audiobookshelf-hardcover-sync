@@ -177,6 +177,41 @@
                         <input type="text" id="audnexus-region" name="audnexus_region" placeholder="e.g., ca, uk" maxlength="2">
                         <small>Preferred Audnexus region (us, ca, uk, au, de, fr, es, in, it, jp). The default preference is US.</small>
                     </div>
+
+                    <div class="form-group">
+                        <label for="collection-mode">Hardcover collection sync</label>
+                        <select id="collection-mode" name="collection_mode">
+                            <option value="off">Off</option>
+                            <option value="with-progress">Collections and progress</option>
+                            <option value="only">Collections only</option>
+                        </select>
+                        <small>Mirror Hardcover lists into Audiobookshelf. Collections only leaves reading progress unchanged.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="collection-targets">Want to Read targets</label>
+                        <textarea id="collection-targets" name="collection_targets" rows="3" placeholder="Audiobooks:Want to Read"></textarea>
+                        <small>Enter library:collection pairs separated by commas, or a JSON array with library_name and collection_name.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label>
+                            <input type="checkbox" id="collection-newest-first" name="collection_newest_first">
+                            Show newest Want to Read additions first
+                        </label>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="collection-list-sources">Manual Hardcover lists (JSON)</label>
+                        <textarea id="collection-list-sources" name="list_sources" rows="3" placeholder='[{"list_id":123,"library_name":"Audiobooks","collection_name":"Reading Queue"}]'></textarea>
+                        <small>Optional. Use the list ID from Hardcover. Ranked lists keep their Hardcover order.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="collection-aliases">Verified ASIN aliases (JSON)</label>
+                        <textarea id="collection-aliases" name="collection_aliases" rows="3" placeholder='{"123":["Hardcover ASIN","Audiobookshelf ASIN"]}'></textarea>
+                        <small>Optional. Map a Hardcover book ID to its Hardcover ASIN and matching Audiobookshelf ASIN, in that order.</small>
+                    </div>
                 </div>
 
                 <div class="form-actions">
@@ -296,6 +331,41 @@
                         <label for="edit-audnexus-region">Audnexus Region:</label>
                         <input type="text" id="edit-audnexus-region" name="audnexus_region" placeholder="e.g., ca, uk" maxlength="2">
                         <small>Preferred Audnexus region (us, ca, uk, au, de, fr, es, in, it, jp). The default preference is US.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="edit-collection-mode">Hardcover collection sync</label>
+                        <select id="edit-collection-mode" name="collection_mode">
+                            <option value="off">Off</option>
+                            <option value="with-progress">Collections and progress</option>
+                            <option value="only">Collections only</option>
+                        </select>
+                        <small>Mirror Hardcover lists into Audiobookshelf. Collections only leaves reading progress unchanged.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="edit-collection-targets">Want to Read targets</label>
+                        <textarea id="edit-collection-targets" name="collection_targets" rows="3" placeholder="Audiobooks:Want to Read"></textarea>
+                        <small>Enter library:collection pairs separated by commas, or a JSON array with library_name and collection_name.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label>
+                            <input type="checkbox" id="edit-collection-newest-first" name="collection_newest_first">
+                            Show newest Want to Read additions first
+                        </label>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="edit-collection-list-sources">Manual Hardcover lists (JSON)</label>
+                        <textarea id="edit-collection-list-sources" name="list_sources" rows="3" placeholder='[{"list_id":123,"library_name":"Audiobooks","collection_name":"Reading Queue"}]'></textarea>
+                        <small>Optional. Use the list ID from Hardcover. Ranked lists keep their Hardcover order.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="edit-collection-aliases">Verified ASIN aliases (JSON)</label>
+                        <textarea id="edit-collection-aliases" name="collection_aliases" rows="3" placeholder='{"123":["Hardcover ASIN","Audiobookshelf ASIN"]}'></textarea>
+                        <small>Optional. Map a Hardcover book ID to its Hardcover ASIN and matching Audiobookshelf ASIN, in that order.</small>
                     </div>
                 </div>
 
