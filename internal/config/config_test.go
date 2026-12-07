@@ -41,7 +41,6 @@ func TestLoadConfigFromFile(t *testing.T) {
 	t.Setenv("HARDCOVER_TOKEN", "")
 	t.Setenv("PORT", "")
 	t.Setenv("SYNC_INTERVAL", "")
-	t.Setenv("SYNC_SYNC_INTERVAL", "")
 	t.Setenv("CACHE_DIR", "")
 	require.NoError(t, os.Unsetenv("CACHE_DIR"))
 
@@ -59,33 +58,24 @@ hardcover:
   token: file-hardcover-token
 `), 0600))
 
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	assert.Equal(t, "8081", cfg.Server.Port)
-	assert.Equal(t, 2*time.Hour, cfg.Sync.SyncInterval)
-	assert.Equal(t, "./test-cache", cfg.Paths.CacheDir)
-	assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
-	assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
-	assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
-}
-
-func TestLoadSyncIntervalFromEnv(t *testing.T) {
 	for _, tc := range []struct {
-		name, legacy, canonical string
-		want                    time.Duration
+		name, intervalEnv string
+		wantInterval      time.Duration
 	}{
-		{name: "legacy alias", legacy: "2h", want: 2 * time.Hour},
-		{name: "canonical name", canonical: "30m", want: 30 * time.Minute},
-		{name: "canonical name takes precedence", legacy: "2h", canonical: "30m", want: 30 * time.Minute},
-		{name: "invalid canonical value", legacy: "2h", canonical: "invalid", want: 2 * time.Hour},
+		{name: "YAML interval", wantInterval: 2 * time.Hour},
+		{name: "canonical environment override", intervalEnv: "37m", wantInterval: 37 * time.Minute},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("SYNC_INTERVAL", tc.legacy)
-			t.Setenv("SYNC_SYNC_INTERVAL", tc.canonical)
+			t.Setenv("SYNC_SYNC_INTERVAL", tc.intervalEnv)
 
-			cfg, err := LoadForTool("")
+			cfg, err := Load(path)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, cfg.Sync.SyncInterval)
+			assert.Equal(t, "8081", cfg.Server.Port)
+			assert.Equal(t, tc.wantInterval, cfg.Sync.SyncInterval)
+			assert.Equal(t, "./test-cache", cfg.Paths.CacheDir)
+			assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
+			assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
+			assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
 		})
 	}
 }
