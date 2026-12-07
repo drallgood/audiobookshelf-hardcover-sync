@@ -31,8 +31,25 @@ type State struct {
 	Version              string                             `json:"version"`
 	Books                map[string]Book                    `json:"books,omitempty"`
 	PendingFinishedDates map[string]FinishedDateRestoration `json:"pendingFinishedDates,omitempty"`
-	mu                   sync.RWMutex                       `json:"-"`
-	dirty                bool                               `json:"-"`
+	// Collection mirror state
+	CollectionBindings     map[string]int `json:"collectionBindings,omitempty"`
+	CollectionBoundTargets []BoundTarget  `json:"collectionBoundTargets,omitempty"`
+	CollectionOwnerID      int            `json:"collectionOwnerId,omitempty"`
+	mu                     sync.RWMutex   `json:"-"`
+	dirty                  bool           `json:"-"`
+}
+
+// BoundTarget is the resolved identity of a collection target, scoped to a
+// profile, Hardcover owner, and resolved ABS library/collection.
+// CollectionID == "" means the target is pending (pre-creation claim).
+type BoundTarget struct {
+	LibraryID      string `json:"libraryId"`
+	CollectionID   string `json:"collectionId"`
+	LibraryName    string `json:"libraryName"`
+	CollectionName string `json:"collectionName"`
+	OwnerID        int    `json:"ownerId"`
+	ABSServerURL   string `json:"absServerUrl,omitempty"`
+	ProfileID      string `json:"profileId,omitempty"`
 }
 
 // FinishedDateRestoration preserves completion dates across Hardcover's status
@@ -877,4 +894,80 @@ func (s *State) IsDirty() bool {
 	defer s.mu.RUnlock()
 
 	return s.dirty
+}
+
+// GetCollectionBindings returns a copy of collection bindings. Collection-sync
+// keys are scoped by source, ABS library, collection, and item identity.
+func (s *State) GetCollectionBindings() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.CollectionBindings == nil {
+		return nil
+	}
+	result := make(map[string]int, len(s.CollectionBindings))
+	for k, v := range s.CollectionBindings {
+		result[k] = v
+	}
+	return result
+}
+
+// SetCollectionBinding stores a source/target-scoped item-to-book binding.
+func (s *State) SetCollectionBinding(bindingKey string, bookID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.CollectionBindings == nil {
+		s.CollectionBindings = make(map[string]int)
+	}
+	s.CollectionBindings[bindingKey] = bookID
+	s.dirty = true
+}
+
+// RemoveCollectionBinding removes the binding for the given scoped key.
+func (s *State) RemoveCollectionBinding(bindingKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.CollectionBindings != nil {
+		delete(s.CollectionBindings, bindingKey)
+		s.dirty = true
+	}
+}
+
+// GetCollectionBoundTargets returns a copy of the bound targets.
+func (s *State) GetCollectionBoundTargets() []BoundTarget {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.CollectionBoundTargets == nil {
+		return nil
+	}
+	result := make([]BoundTarget, len(s.CollectionBoundTargets))
+	copy(result, s.CollectionBoundTargets)
+	return result
+}
+
+// SetCollectionBoundTargets replaces the bound targets.
+func (s *State) SetCollectionBoundTargets(targets []BoundTarget) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.CollectionBoundTargets = targets
+	s.dirty = true
+}
+
+// GetCollectionOwnerID returns the persisted collection owner ID.
+func (s *State) GetCollectionOwnerID() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.CollectionOwnerID
+}
+
+// SetCollectionOwnerID sets the persisted collection owner ID.
+func (s *State) SetCollectionOwnerID(ownerID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.CollectionOwnerID = ownerID
+	s.dirty = true
 }

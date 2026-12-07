@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -466,4 +467,33 @@ func TestMigrateLegacyLastSyncToLastAttemptedAtIdempotently(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, legacy, *state.LastAttemptedAt)
 	require.Nil(t, state.LastSuccessfulAt)
+}
+
+func TestUpdateUserConfigPreservesCollectionNewestFirstOnPartialUpdate(t *testing.T) {
+	repo := newRepositoryWithEncryptionForTest(t)
+	profileID := "collection-settings"
+	require.NoError(t, repo.CreateProfile(
+		profileID, "Collection settings", "http://audiobookshelf.invalid", "abs-token", "hc-token",
+		SyncConfigData{CollectionNewestFirst: true},
+	))
+
+	var partialUpdate SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"collection_only":true}`), &partialUpdate))
+	require.NoError(t, repo.UpdateUserConfig(profileID, "http://audiobookshelf.invalid", "", "", partialUpdate))
+
+	profile, err := repo.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.CollectionNewestFirst, "an omitted field must retain its stored value")
+	require.True(t, profile.SyncConfig.CollectionOnly)
+
+	var clearNewestFirst SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"collection_newest_first":false}`), &clearNewestFirst))
+	require.NoError(t, repo.UpdateUserConfig(profileID, "http://audiobookshelf.invalid", "", "", clearNewestFirst))
+
+	profile, err = repo.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.CollectionNewestFirst, "an explicit false must clear the stored value")
+	require.True(t, profile.SyncConfig.CollectionOnly)
 }

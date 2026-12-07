@@ -1784,6 +1784,7 @@ class SyncProfileApp {
                 ${runError ? `<div class="status-message status-error" data-run-error><strong>Run error:</strong> ${this.escapeHtml(runError)}</div>` : ''}
                 <div class="summary-stats">${groups.map(group => `<div class="stat-item ${group.tone}"><span class="stat-value">${group.count}</span><span class="stat-label">${group.label}</span></div>`).join('')}</div>
                 ${groupsHtml}
+                ${this.renderCollectionResults(snapshot)}
             </div>`;
         content.querySelectorAll('details.outcome-group').forEach(group => {
             group.addEventListener('toggle', () => {
@@ -1791,6 +1792,55 @@ class SyncProfileApp {
                 else open.expandedOutcomes.delete(group.dataset.outcome);
             });
         });
+    }
+
+    renderCollectionResults(snapshot) {
+        const results = snapshot.collection_results || [];
+        const error = snapshot.collection_error || '';
+        const only = snapshot.collection_only === true;
+
+        if (!results.length && !error && !only) return '';
+
+        let html = '<details class="summary-section collection-results"><summary>Collection Sync</summary>';
+        if (only) {
+            html += '<p class="status-message">Collection-only mode: progress sync was bypassed.</p>';
+        }
+        if (error) {
+            html += `<div class="status-message status-error"><strong>Collection error:</strong> ${this.escapeHtml(error)}</div>`;
+        }
+        for (const target of results) {
+            const added = (target.added || []).length;
+            const removed = (target.removed || []).length;
+            const reordered = (target.ordered_ids || []).length > 0;
+            const held = target.held || 0;
+            const unmatched = target.unmatched || 0;
+            const targetError = target.error || '';
+            html += `<div class="collection-target" style="margin:0.5rem 0;padding:0.5rem;border:1px solid var(--border);border-radius:4px;">`;
+            html += `<strong>${this.escapeHtml(target.target_key || target.collection_id || 'target')}</strong>`;
+            if (target.dry_run) html += ' <em>(dry run)</em>';
+            html += `<div style="margin-top:0.25rem;">`;
+            if (added) html += `<span class="stat" style="margin-right:0.5rem;">+${added} added</span>`;
+            if (removed) html += `<span class="stat" style="margin-right:0.5rem;">−${removed} removed</span>`;
+            if (held) html += `<span class="stat" style="margin-right:0.5rem;">${held} held</span>`;
+            if (unmatched) html += `<span class="stat" style="margin-right:0.5rem;">${unmatched} unmatched</span>`;
+            if (reordered && !targetError) html += `<span class="stat" style="margin-right:0.5rem;">${target.dry_run ? 'would update order' : 'order updated'}</span>`;
+            if (!added && !removed && !reordered && !held && !unmatched && !targetError) html += '<span class="stat">no changes</span>';
+            html += '</div>';
+            if (targetError) {
+                html += `<div class="status-message status-error" style="margin-top:0.25rem;">${this.escapeHtml(targetError)}</div>`;
+            }
+            const ambiguous = target.ambiguous || [];
+            if (ambiguous.length) {
+                html += '<div style="margin-top:0.25rem;font-size:0.85em;">';
+                for (const entry of ambiguous) {
+                    html += `<div>⚠ ${this.escapeHtml(entry.hardcover_title || entry.hardcover_book_id)}: ${this.escapeHtml(entry.reason || 'ambiguous')}</div>`;
+                }
+                html += '</div>';
+            }
+            html += '</div>';
+        }
+        html += '</details>';
+        return html;
     }
 
     renderHardcoverCandidate(record, actionsHTML = '') {
@@ -3307,6 +3357,8 @@ class SyncProfileApp {
             this.showToast('Profile ID must be 244 characters or fewer.', 'error');
             return;
         }
+        const collections = this.readCollectionSettings(formData);
+        if (!collections) return;
         const profileData = {
             id: profileId,
             name: formData.get('name'),
@@ -3330,7 +3382,8 @@ class SyncProfileApp {
                 dry_run: formData.get('dry_run') === 'on',
                 test_book_filter: '',
                 test_book_limit: 0,
-                audnexus_region: formData.get('audnexus_region') || ''
+                audnexus_region: formData.get('audnexus_region') || '',
+                ...collections
             }
         };
         const mutationKey = 'create-profile';
@@ -3467,7 +3520,18 @@ class SyncProfileApp {
         
         // Audnexus region
         document.getElementById('edit-audnexus-region').value = config.audnexus_region || '';
-        
+
+        // Collection settings
+        document.getElementById('edit-collection-mode').value = this.toBool(config.collection_only, false)
+            ? 'only' : this.toBool(config.sync_collections, false) ? 'with-progress' : 'off';
+        document.getElementById('edit-collection-newest-first').checked = this.toBool(config.collection_newest_first, false);
+        document.getElementById('edit-collection-targets').value = config.collection_targets?.length
+            ? JSON.stringify(config.collection_targets, null, 2) : '';
+        document.getElementById('edit-collection-list-sources').value = config.list_sources?.length
+            ? JSON.stringify(config.list_sources, null, 2) : '';
+        document.getElementById('edit-collection-aliases').value = Object.keys(config.collection_aliases || {}).length
+            ? JSON.stringify(config.collection_aliases, null, 2) : '';
+
         document.getElementById('edit-user-modal').style.display = 'block';
     }
 
@@ -3485,7 +3549,9 @@ class SyncProfileApp {
         if (this.isViewer()) return;
         const formData = new FormData(event.target);
         const userId = formData.get('id');
-        
+        const collections = this.readCollectionSettings(formData);
+        if (!collections) return;
+
         // Update user name
         const userUpdateData = {
             name: formData.get('name')
@@ -3513,7 +3579,8 @@ class SyncProfileApp {
                 dry_run: formData.get('dry_run') === 'on',
                 test_book_filter: '',
                 test_book_limit: 0,
-                audnexus_region: formData.get('audnexus_region') || ''
+                audnexus_region: formData.get('audnexus_region') || '',
+                ...collections
             }
         };
         const mutationKey = 'edit-profile';
@@ -3832,6 +3899,56 @@ class SyncProfileApp {
             return [];
         }
         return value.split(',').map(item => item.trim()).filter(item => item.length > 0);
+    }
+
+    readCollectionSettings(formData) {
+        const text = field => String(formData.get(field) || '').trim();
+        const json = (value, fallback, label) => {
+            if (!value) return fallback;
+            try {
+                return JSON.parse(value);
+            } catch {
+                throw new Error(`Enter valid JSON for ${label}.`);
+            }
+        };
+        const name = value => typeof value === 'string' && value.trim() !== '';
+        const target = row => name(row?.library_name) && name(row?.collection_name);
+        try {
+            const rawTargets = text('collection_targets');
+            const targets = rawTargets.startsWith('[')
+                ? json(rawTargets, [], 'Want to Read targets')
+                : this.parseCommaSeparated(rawTargets).map(value => {
+                    const separator = value.indexOf(':');
+                    return separator < 0 ? null : {
+                        library_name: value.slice(0, separator).trim(),
+                        collection_name: value.slice(separator + 1).trim()
+                    };
+                });
+            if (!Array.isArray(targets) || !targets.every(target)) {
+                throw new Error('Enter a library and collection name for each Want to Read target.');
+            }
+            const lists = json(text('list_sources'), [], 'manual Hardcover lists');
+            if (!Array.isArray(lists) || !lists.every(row => target(row) && Number.isSafeInteger(row.list_id) && row.list_id > 0)) {
+                throw new Error('Enter a positive list ID, library name, and collection name for each manual list.');
+            }
+            const aliases = json(text('collection_aliases'), {}, 'verified ASIN aliases');
+            if (!aliases || typeof aliases !== 'object' || Array.isArray(aliases) ||
+                !Object.entries(aliases).every(([id, pair]) => /^\d+$/.test(id) && Array.isArray(pair) && pair.length === 2 && pair.every(name))) {
+                throw new Error('Enter two ASINs for each Hardcover book ID: Hardcover first, then Audiobookshelf.');
+            }
+            const mode = text('collection_mode');
+            return {
+                sync_collections: mode === 'with-progress' || mode === 'only',
+                collection_only: mode === 'only',
+                collection_targets: targets,
+                collection_newest_first: formData.get('collection_newest_first') === 'on',
+                list_sources: lists,
+                collection_aliases: aliases
+            };
+        } catch (error) {
+            this.showToast(error.message, 'error');
+            return null;
+        }
     }
 
     escapeHtml(text) {

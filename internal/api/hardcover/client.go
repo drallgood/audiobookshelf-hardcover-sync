@@ -910,6 +910,30 @@ func (c *Client) executeGraphQLMutation(ctx context.Context, mutation string, va
 	return c.executeGraphQLOperation(ctx, mutationOperation, mutation, variables, result)
 }
 
+const currentUserQuery = `query GetCurrentUserID { me { id } }`
+
+// fetchCurrentUserID queries and validates the current user without reading or
+// writing the cached value. Cached and fresh accessors share this decoding.
+func (c *Client) fetchCurrentUserID(ctx context.Context) (int, error) {
+	var resp struct {
+		Me []struct {
+			ID int `json:"id"`
+		} `json:"me"`
+	}
+
+	if err := c.GraphQLQuery(ctx, currentUserQuery, nil, &resp); err != nil {
+		return 0, fmt.Errorf("failed to get current user ID: %w", err)
+	}
+	if len(resp.Me) == 0 {
+		return 0, fmt.Errorf("no user data returned from API")
+	}
+	userID := resp.Me[0].ID
+	if userID == 0 {
+		return 0, fmt.Errorf("received invalid user ID from API: %d", userID)
+	}
+	return userID, nil
+}
+
 // GetCurrentUserID gets the current user's ID from the Hardcover GraphQL API
 // It returns the user ID from cache if available, otherwise fetches it from the API
 // and caches it for future use. The function is safe for concurrent access.
@@ -950,36 +974,9 @@ func (c *Client) GetCurrentUserID(ctx context.Context) (int, error) {
 
 	c.logger.Debug("User ID not in cache, fetching from Hardcover API", nil)
 
-	// Define the GraphQL query
-	query := `
-		query GetCurrentUserID {
-			me {
-				id
-			}
-		}`
-
-	// Define the response structure
-	var resp struct {
-		Me []struct {
-			ID int `json:"id"`
-		} `json:"me"`
-	}
-
-	// Execute the query
-	err := c.GraphQLQuery(ctx, query, nil, &resp)
+	userID, err := c.fetchCurrentUserID(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("failed to get current user ID: %w", err)
-	}
-
-	// Check if we got any results
-	if len(resp.Me) == 0 {
-		return 0, fmt.Errorf("no user data returned from API")
-	}
-
-	// Check if we got a valid user ID
-	userID := resp.Me[0].ID
-	if userID == 0 {
-		return 0, fmt.Errorf("received invalid user ID from API: %d", userID)
+		return 0, err
 	}
 
 	fetchedUserID = userID
@@ -4336,4 +4333,319 @@ func (c *Client) CheckExistingFinishedRead(ctx context.Context, input CheckExist
 		HasFinishedRead: hasFinishedRead,
 		LastFinishedAt:  lastFinishedAt,
 	}, nil
+}
+
+// UserBookRow represents one row from the owner-scoped user_books query.
+type UserBookRow struct {
+	ID        int              `json:"id"`
+	BookID    int              `json:"book_id"`
+	StatusID  int              `json:"status_id"`
+	DateAdded string           `json:"date_added"`
+	Edition   *UserBookEdition `json:"edition"`
+	Book      *UserBookBook    `json:"book"`
+}
+
+// UserBookEdition is the edition detail within a user_books row.
+type UserBookEdition struct {
+	ASIN            string            `json:"asin"`
+	ISBN10          string            `json:"isbn_10"`
+	ISBN13          string            `json:"isbn_13"`
+	ReadingFormatID int               `json:"reading_format_id"`
+	BookMappings    []UserBookMapping `json:"book_mappings"`
+}
+
+// UserBookMapping is one book_mappings entry on an edition.
+type UserBookMapping struct {
+	ExternalID string           `json:"external_id"`
+	Platform   UserBookPlatform `json:"platform"`
+}
+
+// UserBookPlatform is the platform name within a book_mappings entry.
+type UserBookPlatform struct {
+	Name string `json:"name"`
+}
+
+// UserBookBook is the book detail within a user_books row.
+type UserBookBook struct {
+	Title         string                 `json:"title"`
+	Contributions []UserBookContribution `json:"contributions"`
+	// Editions carries the work's audiobook editions for manual list rows.
+	// user_books rows do not request this projection.
+	Editions []UserBookEdition `json:"editions,omitempty"`
+	// EditionsCapped reports that Editions hit its query bound and is therefore
+	// not a complete list of the work's audiobook editions.
+	EditionsCapped bool `json:"-"`
+}
+
+// UserBookContribution is one contribution entry on a book.
+type UserBookContribution struct {
+	Contribution string         `json:"contribution"`
+	Author       UserBookAuthor `json:"author"`
+}
+
+// UserBookAuthor is the author within a contribution.
+type UserBookAuthor struct {
+	Name string `json:"name"`
+}
+
+// keysetPageSize is the number of rows requested per keyset page. Every
+// owner-scoped row query embeds it so the pager and the wire limit cannot drift.
+const keysetPageSize = 100
+
+// keysetMaxPages bounds keyset pagination so a misbehaving API cannot loop
+// forever. Collection mirrors never approach this for real accounts.
+const keysetMaxPages = 500
+
+var getUserBooksQuery = fmt.Sprintf(`
+	query GetUserBooks($user: Int!, $after: Int!) {
+		user_books(
+			where: {user_id: {_eq: $user}, id: {_gt: $after}}
+			order_by: {id: asc}
+			limit: %d
+		) {
+			id
+			book_id
+			status_id
+			date_added
+			edition {
+				asin
+				isbn_10
+				isbn_13
+				reading_format_id
+				book_mappings {
+					external_id
+					platform { name }
+				}
+			}
+			book {
+				title
+				contributions {
+					contribution
+					author { name }
+				}
+			}
+		}
+	}`, keysetPageSize)
+
+// GetCurrentUser fetches the current user's ID without caching.
+// Use this for fresh-owner rechecks where the cached value may be stale.
+func (c *Client) GetCurrentUser(ctx context.Context) (int, error) {
+	return c.fetchCurrentUserID(ctx)
+}
+
+// ListBook represents one row from the owner-scoped list_books query.
+type ListBook struct {
+	ID        int              `json:"id"`
+	BookID    int              `json:"book_id"`
+	ListID    int              `json:"list_id"`
+	Position  *int             `json:"position"`
+	DateAdded string           `json:"date_added"`
+	Edition   *UserBookEdition `json:"edition"`
+	Book      *UserBookBook    `json:"book"`
+}
+
+// getListBookAudioEditionsLimit bounds the per-work edition evidence returned
+// inside each list_books page. One extra row is requested so a capped result is
+// distinguishable from a work that has exactly the limit number of editions.
+const getListBookAudioEditionsLimit = 100
+const getListBookAudioEditionsQueryLimit = getListBookAudioEditionsLimit + 1
+
+var getListBooksQuery = fmt.Sprintf(`
+	query GetListBooks($list: Int!, $after: Int!) {
+		list_books(
+			where: {list_id: {_eq: $list}, id: {_gt: $after}}
+			order_by: {id: asc}
+			limit: %d
+		) {
+			id
+			book_id
+			list_id
+			position
+			date_added
+			edition {
+				asin
+				isbn_10
+				isbn_13
+				reading_format_id
+				book_mappings {
+					external_id
+					platform { name }
+				}
+			}
+			book {
+				title
+				contributions {
+					contribution
+					author { name }
+				}
+				editions(
+					where: {reading_format_id: {_in: [2, 3]}}
+					order_by: {id: asc}
+					limit: %d
+				) {
+					asin
+					isbn_10
+					isbn_13
+					reading_format_id
+					book_mappings {
+						external_id
+						platform { name }
+					}
+				}
+			}
+		}
+	}`, keysetPageSize, getListBookAudioEditionsQueryLimit)
+
+// limitListBookAudioEditions trims the one extra requested edition row and
+// records that the returned evidence is incomplete. Matching must not treat a
+// capped edition list as exhaustive.
+func limitListBookAudioEditions(book *UserBookBook) {
+	if book == nil || len(book.Editions) <= getListBookAudioEditionsLimit {
+		return
+	}
+	book.Editions = book.Editions[:getListBookAudioEditionsLimit]
+	book.EditionsCapped = true
+}
+
+// ListInfo represents one Hardcover manual list.
+type ListInfo struct {
+	ID     int    `json:"id"`
+	Name   string `json:"name"`
+	Ranked bool   `json:"ranked"`
+}
+
+const listOwnedByUserQuery = `query ListOwnedByUser($user: Int!, $list: Int!) {
+	lists(where: {user_id: {_eq: $user}, id: {_eq: $list}}, limit: 1) {
+		id
+	}
+}`
+
+// ListOwnedByUser reports whether a manual list belongs to the given user. It
+// asks for that exact list instead of fetching every list the user owns.
+func (c *Client) ListOwnedByUser(ctx context.Context, userID, listID int) (bool, error) {
+	if userID <= 0 || listID <= 0 {
+		return false, fmt.Errorf("user ID and list ID are required")
+	}
+	var result struct {
+		Lists *[]struct {
+			ID int `json:"id"`
+		} `json:"lists"`
+	}
+	if err := c.GraphQLQuery(ctx, listOwnedByUserQuery, map[string]interface{}{
+		"user": userID,
+		"list": listID,
+	}, &result); err != nil {
+		return false, fmt.Errorf("failed to check list ownership: %w", err)
+	}
+	if result.Lists == nil {
+		return false, fmt.Errorf("malformed response: missing lists array")
+	}
+	switch len(*result.Lists) {
+	case 0:
+		return false, nil
+	case 1:
+		if (*result.Lists)[0].ID != listID {
+			return false, fmt.Errorf("list ownership response returned list %d for list %d", (*result.Lists)[0].ID, listID)
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("list ownership response returned %d rows", len(*result.Lists))
+	}
+}
+
+// collectKeysetRows reads strictly increasing IDs until the final short page.
+func collectKeysetRows[T any](
+	ctx context.Context,
+	label string,
+	fetch func(context.Context, int) ([]T, error),
+	id func(T) int,
+) ([]T, error) {
+	var all []T
+	after := 0
+	lastID := 0
+
+	for page := range keysetMaxPages {
+		batch, err := fetch(ctx, after)
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch %s page %d: %w", label, page, err)
+		}
+		if len(batch) == 0 {
+			return all, nil
+		}
+
+		for _, row := range batch {
+			rowID := id(row)
+			if rowID <= lastID {
+				return nil, fmt.Errorf("%s not strictly ascending: row %d <= last %d", label, rowID, lastID)
+			}
+			lastID = rowID
+		}
+
+		all = append(all, batch...)
+		if len(batch) < keysetPageSize {
+			return all, nil
+		}
+		after = lastID
+	}
+
+	return nil, fmt.Errorf("%s pagination exceeded %d pages", label, keysetMaxPages)
+}
+
+// GetListBooks fetches all list_books rows for the given list using keyset
+// pagination. Returns all rows with their positions. The caller uses position
+// for ordering (ascending, with ID tie-break for null positions).
+// The list must be owned by the given user.
+func (c *Client) GetListBooks(ctx context.Context, userID, listID int) ([]ListBook, error) {
+	owned, err := c.ListOwnedByUser(ctx, userID, listID)
+	if err != nil {
+		return nil, err
+	}
+	if !owned {
+		return nil, fmt.Errorf("list %d not owned by user %d", listID, userID)
+	}
+
+	return collectKeysetRows(ctx, "list books", func(ctx context.Context, after int) ([]ListBook, error) {
+		var result struct {
+			ListBooks *[]ListBook `json:"list_books"`
+		}
+		if err := c.GraphQLQuery(ctx, getListBooksQuery, map[string]interface{}{
+			"list":  listID,
+			"after": after,
+		}, &result); err != nil {
+			return nil, err
+		}
+		if result.ListBooks == nil {
+			return nil, fmt.Errorf("malformed response: missing list_books array")
+		}
+
+		batch := *result.ListBooks
+		for i := range batch {
+			limitListBookAudioEditions(batch[i].Book)
+			if batch[i].ListID != listID || batch[i].BookID <= 0 {
+				return nil, fmt.Errorf("invalid row %d for list %d", batch[i].ID, listID)
+			}
+		}
+		return batch, nil
+	}, func(row ListBook) int { return row.ID })
+}
+
+// GetUserBooks fetches all user_books rows for the given owner using keyset
+// pagination. Returns all rows across all statuses. The caller derives the
+// Want to Read subset (status_id == 1) from the result.
+func (c *Client) GetUserBooks(ctx context.Context, userID int) ([]UserBookRow, error) {
+	return collectKeysetRows(ctx, "user books", func(ctx context.Context, after int) ([]UserBookRow, error) {
+		var result struct {
+			UserBooks *[]UserBookRow `json:"user_books"`
+		}
+		if err := c.GraphQLQuery(ctx, getUserBooksQuery, map[string]interface{}{
+			"user":  userID,
+			"after": after,
+		}, &result); err != nil {
+			return nil, err
+		}
+		if result.UserBooks == nil {
+			return nil, fmt.Errorf("malformed response: missing user_books array")
+		}
+		return *result.UserBooks, nil
+	}, func(row UserBookRow) int { return row.ID })
 }
