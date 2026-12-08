@@ -697,66 +697,120 @@ func (c *Client) GetLibraryItemsPaged(ctx context.Context, libraryID string, lim
 	return &result, nil
 }
 
+// listeningSessionsResponse is the paginated envelope of
+// GET /api/me/listening-sessions. Sessions are sorted newest first and the
+// endpoint serves them in pages of itemsPerPage.
+type listeningSessionsResponse struct {
+	Sessions     []models.AudiobookshelfListeningSession `json:"sessions"`
+	Total        flexibleInt                             `json:"total"`
+	NumPages     flexibleInt                             `json:"numPages"`
+	Page         flexibleInt                             `json:"page"`
+	ItemsPerPage flexibleInt                             `json:"itemsPerPage"`
+}
+
+// maxListeningSessionPages bounds pagination so a server that keeps
+// reporting pages cannot loop the client forever.
+const maxListeningSessionPages = 100
+
+// listeningSessionItemsPerPage is the page size requested for listening
+// sessions. Audiobookshelf defaults to 10.
+const listeningSessionItemsPerPage = 50
+
+// listeningSessionFutureTolerance is the skew allowed on a session
+// UpdatedAt before it is rejected as future evidence. Audiobookshelf
+// timestamps come from client devices, so a small clock skew is expected.
+const listeningSessionFutureTolerance = time.Minute
+
 // GetListeningSessions fetches recent listening sessions from Audiobookshelf
-func (c *Client) GetListeningSessions(ctx context.Context, since time.Time) ([]models.AudiobookshelfBook, error) {
+// and returns the sessions themselves. The endpoint returns a paginated
+// envelope with sessions sorted newest first; pages are followed until the
+// last one is reached. Older Audiobookshelf versions return a bare array,
+// which is accepted as a single page.
+//
+// The endpoint ignores the since parameter, so sessions are filtered
+// client-side: a session is kept when UpdatedAt is at or after since and
+// not more than one minute in the future. Paging stops once a page is
+// wholly older than the cutoff.
+func (c *Client) GetListeningSessions(ctx context.Context, since time.Time) ([]models.AudiobookshelfListeningSession, error) {
 	const endpoint = "/me/listening-sessions"
 	log := c.logger.With(map[string]interface{}{
 		"endpoint": endpoint,
 		"since":    since,
 	})
 
-	// Build URL with query parameters
-	url := fmt.Sprintf("%s?since=%d", c.baseURL+apiPath+endpoint, since.Unix()*1000)
+	sinceMillis := since.UnixMilli()
+	futureCutoffMillis := time.Now().Add(listeningSessionFutureTolerance).UnixMilli()
 
-	// Create request
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		log.Error("Failed to create request", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
+	var sessions []models.AudiobookshelfListeningSession
+	for page := 0; ; page++ {
+		if page >= maxListeningSessionPages {
+			return nil, fmt.Errorf("listening sessions exceeded %d pages", maxListeningSessionPages)
+		}
 
-	// Set headers
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("Accept", "application/json")
+		// The endpoint documents itemsPerPage and page as its query
+		// parameters. The since filter is not supported by the server,
+		// so the parameter is kept for compatibility with the previous
+		// request shape and filtering happens client-side.
+		endpointWithParams := fmt.Sprintf("%s?since=%d&itemsPerPage=%d&page=%d",
+			endpoint, since.Unix()*1000, listeningSessionItemsPerPage, page)
 
-	// Execute request
-	log.Debug("Fetching listening sessions", nil)
-	resp, err := c.client.Do(req)
-	if err != nil {
-		log.Error("Failed to fetch listening sessions", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return nil, fmt.Errorf("failed to fetch listening sessions: %w", err)
-	}
-	defer resp.Body.Close()
+		var raw json.RawMessage
+		if err := c.doCollectionRequest(ctx, http.MethodGet, endpointWithParams, nil, &raw); err != nil {
+			log.Error("Failed to fetch listening sessions", map[string]interface{}{
+				"page":  page,
+				"error": err.Error(),
+			})
+			return nil, err
+		}
 
-	// Check status code
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		log.Error("Unexpected status code", map[string]interface{}{
-			"status":   resp.StatusCode,
-			"response": string(body),
-		})
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-	}
+		var envelope listeningSessionsResponse
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			// Older Audiobookshelf versions return a bare array of
+			// sessions instead of the paginated envelope. Accept both
+			// shapes so the client works against either server.
+			var legacy []models.AudiobookshelfListeningSession
+			if legacyErr := json.Unmarshal(raw, &legacy); legacyErr != nil {
+				return nil, fmt.Errorf("failed to decode listening sessions: neither the paginated envelope nor a bare array: %w", err)
+			}
+			for _, session := range legacy {
+				if listeningSessionInRange(session, sinceMillis, futureCutoffMillis) {
+					sessions = append(sessions, session)
+				}
+			}
+			break
+		}
 
-	// Parse response
-	var sessions []models.AudiobookshelfBook
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		log.Error("Failed to read response body", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return nil, fmt.Errorf("failed to read response body: %w", err)
-	}
+		// A missing or null sessions field is malformed; an explicitly
+		// empty array is a legitimate empty page.
+		if envelope.Sessions == nil {
+			return nil, fmt.Errorf("malformed listening sessions response: missing sessions array")
+		}
 
-	if err := json.Unmarshal(body, &sessions); err != nil {
-		log.Error("Failed to decode response", map[string]interface{}{
-			"error": err.Error(),
-		})
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+		// Validate the echoed page number before any cutoff or
+		// last-page stop, so a malformed or mismatched page cannot
+		// terminate pagination as success.
+		if int(envelope.Page) != page {
+			return nil, fmt.Errorf("page mismatch: requested %d, got %d", page, int(envelope.Page))
+		}
+
+		// Sessions arrive newest first. Keep the ones in range and stop
+		// once a page is wholly older than the cutoff.
+		pageHasRecent := false
+		for _, session := range envelope.Sessions {
+			if session.UpdatedAt >= sinceMillis {
+				pageHasRecent = true
+			}
+			if listeningSessionInRange(session, sinceMillis, futureCutoffMillis) {
+				sessions = append(sessions, session)
+			}
+		}
+		if !pageHasRecent {
+			break
+		}
+
+		if int(envelope.NumPages) == 0 || page+1 >= int(envelope.NumPages) {
+			break
+		}
 	}
 
 	log.Debug("Successfully fetched listening sessions", map[string]interface{}{
@@ -764,4 +818,11 @@ func (c *Client) GetListeningSessions(ctx context.Context, since time.Time) ([]m
 	})
 
 	return sessions, nil
+}
+
+// listeningSessionInRange reports whether a session belongs to the recent
+// window: UpdatedAt at or after sinceMillis and not more than a minute in
+// the future. Audiobookshelf sends timestamps in Unix milliseconds.
+func listeningSessionInRange(session models.AudiobookshelfListeningSession, sinceMillis, futureCutoffMillis int64) bool {
+	return session.UpdatedAt >= sinceMillis && session.UpdatedAt <= futureCutoffMillis
 }
