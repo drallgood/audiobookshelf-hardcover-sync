@@ -978,6 +978,24 @@ profile in the web UI, or carried into the default profile from an existing
 
 > Note: The Hardcover client is created with a unified configuration (NewClientWithConfig), honoring `hardcover.base_url` and `rate_limit.*` settings.
 
+#### Automatic Sync Schedule
+
+The global `sync.sync_interval` setting controls how often all profiles sync
+(default: `1h`). Set it in `config.yaml`, with the `SYNC_SYNC_INTERVAL`
+environment variable, or with the `--sync-interval` flag, then restart the
+service. `SYNC_INTERVAL` remains a legacy alias; a valid `SYNC_SYNC_INTERVAL`
+value takes precedence. Profiles cannot have separate schedules, and any
+previously saved profile interval is ignored.
+
+When automatic syncing is enabled, the service attempts an initial sync for
+each profile about five seconds after startup, without waiting for the regular
+interval. With `--server-only`, neither startup nor periodic syncs run.
+
+For profiles that sync reading progress, both startup and periodic syncs use
+each profile's **Enable Incremental Sync** setting. Turn it off to run a full
+progress sync; there is no separate schedule for occasional full syncs
+alongside incremental runs.
+
 #### Environment Variables
 - `AUDIOBOOKSHELF_URL`: Audiobookshelf server URL (required)
 - `AUDIOBOOKSHELF_NETWORK_TRUST`: Deployment-wide ABS destination policy
@@ -1012,7 +1030,8 @@ hardcover:
 | `HARDCOVER_BASE_URL` | Hardcover API base URL | `hardcover.base_url` | Override default endpoint |
 | `RATE_LIMIT_RATE` | Min time between requests | `rate_limit.rate` | e.g. `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | `rate_limit.max_concurrent` | e.g. `1` |
-| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Global scheduler interval |
+| `SYNC_SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Global scheduler interval |
+| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy alias |
 | `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Global default; set per profile in the web UI |
 | `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Global default |
 | `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Global default |

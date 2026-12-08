@@ -58,14 +58,26 @@ hardcover:
   token: file-hardcover-token
 `), 0600))
 
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	assert.Equal(t, "8081", cfg.Server.Port)
-	assert.Equal(t, 2*time.Hour, cfg.Sync.SyncInterval)
-	assert.Equal(t, "./test-cache", cfg.Paths.CacheDir)
-	assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
-	assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
-	assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
+	for _, tc := range []struct {
+		name, intervalEnv string
+		wantInterval      time.Duration
+	}{
+		{name: "YAML interval", wantInterval: 2 * time.Hour},
+		{name: "canonical environment override", intervalEnv: "37m", wantInterval: 37 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SYNC_SYNC_INTERVAL", tc.intervalEnv)
+
+			cfg, err := Load(path)
+			require.NoError(t, err)
+			assert.Equal(t, "8081", cfg.Server.Port)
+			assert.Equal(t, tc.wantInterval, cfg.Sync.SyncInterval)
+			assert.Equal(t, "./test-cache", cfg.Paths.CacheDir)
+			assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
+			assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
+			assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
+		})
+	}
 }
 
 func TestValidateRequiresOnlyAudiobookshelfURL(t *testing.T) {

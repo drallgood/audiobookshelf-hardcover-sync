@@ -1817,24 +1817,6 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	// Apply sync config from profile
 	syncConfig := profileConfig.SyncConfig
 
-	// Always apply the sync config from the profile
-	// The config in the profile should already have the correct values (either defaults or explicitly set)
-
-	// Parse sync interval if provided
-	if syncConfig.SyncInterval != "" {
-		duration, err := time.ParseDuration(syncConfig.SyncInterval)
-		if err != nil {
-			s.logger.Warn("Invalid sync interval, using default", map[string]interface{}{
-				"profileID": profileConfig.Profile.ID,
-				"interval":  syncConfig.SyncInterval,
-				"error":     err,
-			})
-			duration = 1 * time.Hour // Default to 1 hour if invalid
-		}
-		config.Sync.SyncInterval = duration
-	}
-
-	// Apply all sync config values from the profile
 	config.Sync.Incremental = syncConfig.Incremental
 	config.Sync.OwnershipRecheckDays = effectiveProfileOwnershipRecheckDays(syncConfig.OwnershipRecheckDays)
 	// Make state file path profile-specific to avoid conflicts. Keep this

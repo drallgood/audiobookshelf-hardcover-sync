@@ -3372,7 +3372,6 @@ class SyncProfileApp {
                     include: this.parseCommaSeparated(formData.get('include_libraries')),
                     exclude: this.parseCommaSeparated(formData.get('exclude_libraries'))
                 },
-                sync_interval: formData.get('sync_interval'),
                 minimum_progress: parseFloat(formData.get('minimum_progress')),
                 sync_want_to_read: formData.get('sync_want_to_read') === 'on',
                 process_unread_books: formData.get('process_unread_books') === 'on',
@@ -3501,7 +3500,6 @@ class SyncProfileApp {
         
         // Sync configuration fields
         document.getElementById('edit-incremental').checked = this.toBool(config.incremental, false);
-        document.getElementById('edit-sync-interval').value = config.sync_interval || '6h';
         document.getElementById('edit-minimum-progress').value = config.minimum_progress || 0.01;
         document.getElementById('edit-sync-want-to-read').checked = this.toBool(config.sync_want_to_read, true);
         document.getElementById('edit-process-unread-books').checked = this.toBool(config.process_unread_books, true);
@@ -3569,7 +3567,6 @@ class SyncProfileApp {
                     include: this.parseCommaSeparated(formData.get('include_libraries')),
                     exclude: this.parseCommaSeparated(formData.get('exclude_libraries'))
                 },
-                sync_interval: formData.get('sync_interval'),
                 minimum_progress: parseFloat(formData.get('minimum_progress')),
                 sync_want_to_read: formData.get('sync_want_to_read') === 'on',
                 process_unread_books: formData.get('process_unread_books') === 'on',
