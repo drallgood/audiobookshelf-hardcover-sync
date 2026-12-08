@@ -89,3 +89,27 @@ sync:
 	require.True(t, profile.SyncConfig.SyncCollections)
 	require.True(t, profile.SyncConfig.CollectionOnly)
 }
+
+func TestMigrateFromSingleUserConfigCarriesActiveProgressOnly(t *testing.T) {
+	t.Setenv("SYNC_ACTIVE_PROGRESS_ONLY", "")
+	repo := newRepositoryWithEncryptionForTest(t)
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+server:
+  enable_web_ui: true
+audiobookshelf:
+  url: "http://audiobookshelf.invalid"
+  token: "abs-token"
+hardcover:
+  token: "hc-token"
+sync:
+  active_progress_only: true
+`), 0o600))
+
+	require.NoError(t, NewMigrationManager(repo, logger.Get()).MigrateFromSingleUserConfig(configPath))
+	profile, err := repo.GetProfile("default")
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly,
+		"the legacy active_progress_only setting must be carried into the default profile")
+}

@@ -791,7 +791,6 @@ func addListeningSession(up *models.AudiobookshelfUserProgress, libraryItemID st
 		UpdatedAt:     updatedAt,
 	})
 }
-
 func TestProcessBookMergesUserProgressBeforeUnreadSkip(t *testing.T) {
 	svc, mockClient := createTestService()
 	svc.config.Sync.Incremental = false

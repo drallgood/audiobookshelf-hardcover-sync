@@ -497,3 +497,39 @@ func TestUpdateUserConfigPreservesCollectionNewestFirstOnPartialUpdate(t *testin
 	require.False(t, profile.SyncConfig.CollectionNewestFirst, "an explicit false must clear the stored value")
 	require.True(t, profile.SyncConfig.CollectionOnly)
 }
+
+func TestUpdateUserConfigPreservesAndClearsActiveProgressOnly(t *testing.T) {
+	repo := newRepositoryWithEncryptionForTest(t)
+	profileID := "active-progress-settings"
+	require.NoError(t, repo.CreateProfile(
+		profileID, "Active progress settings", "http://audiobookshelf.invalid", "abs-token", "hc-token",
+		SyncConfigData{ActiveProgressOnly: true},
+	))
+
+	// An omitted field must retain its stored value.
+	var partialUpdate SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_owned":true}`), &partialUpdate))
+	require.NoError(t, repo.UpdateUserConfig(profileID, "http://audiobookshelf.invalid", "", "", partialUpdate))
+	profile, err := repo.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly, "an omitted field must retain its stored value")
+	require.True(t, profile.SyncConfig.SyncOwned)
+
+	// An explicit false must clear the stored value.
+	var clearActive SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"active_progress_only":false}`), &clearActive))
+	require.NoError(t, repo.UpdateUserConfig(profileID, "http://audiobookshelf.invalid", "", "", clearActive))
+	profile, err = repo.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.ActiveProgressOnly, "an explicit false must clear the stored value")
+	require.True(t, profile.SyncConfig.SyncOwned)
+
+	// A null value must be rejected at the JSON boundary.
+	var nullUpdate SyncConfigData
+	require.ErrorContains(t,
+		json.Unmarshal([]byte(`{"active_progress_only":null}`), &nullUpdate),
+		`sync config field "active_progress_only" cannot be null`,
+	)
+}

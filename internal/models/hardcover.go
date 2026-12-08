@@ -74,6 +74,7 @@ type Edition struct {
 	ASIN            string        `json:"asin,omitempty"`
 	ReleaseDate     string        `json:"release_date,omitempty"`
 	ReadingFormatID string        `json:"reading_format_id,omitempty"`
+	AudioSeconds    int           `json:"audio_seconds,omitempty"`
 	BookMappings    []BookMapping `json:"book_mappings,omitempty"`
 }
 

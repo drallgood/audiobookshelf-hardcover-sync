@@ -2545,3 +2545,63 @@ func TestCollectionProfileActive(t *testing.T) {
 	require.NoError(t, service.repository.DeleteProfile("enabled"))
 	require.False(t, service.collectionProfileActive("enabled"), "a soft-deleted profile is inactive")
 }
+
+func TestProfileActiveProgressOnlyMappingAndPersistence(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	const profileID = "active-progress-mapping"
+
+	require.NoError(t, service.CreateProfile(
+		profileID,
+		"Active progress profile",
+		"http://audiobookshelf",
+		"abs-token",
+		"hc-token",
+		database.SyncConfigData{ActiveProgressOnly: true},
+	))
+	profile, err := service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly)
+	require.True(t, service.createProfileSpecificConfig(profile).Sync.ActiveProgressOnly,
+		"the profile setting must reach the runtime sync config")
+
+	// An omitted field preserves the saved value.
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		database.SyncConfigData{SyncOwned: true},
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly, "omitted fields preserve the saved value")
+	require.True(t, profile.SyncConfig.SyncOwned)
+
+	// An explicit false clears the saved value.
+	var clearRequest struct {
+		SyncConfig database.SyncConfigData `json:"sync_config"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_config":{"active_progress_only":false}}`), &clearRequest))
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		clearRequest.SyncConfig,
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.ActiveProgressOnly, "an explicit false clears the saved value")
+	require.False(t, service.createProfileSpecificConfig(profile).Sync.ActiveProgressOnly)
+
+	// A legacy profile without the field defaults to false.
+	legacyProfile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "legacy-active-progress"},
+		SyncConfig: database.SyncConfigData{},
+	}
+	require.False(t, service.createProfileSpecificConfig(legacyProfile).Sync.ActiveProgressOnly,
+		"a missing field must default to false")
+}

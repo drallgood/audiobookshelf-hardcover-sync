@@ -68,6 +68,12 @@ sync:
   
   # Mark synced books as owned in Hardcover
   sync_owned: true
+  # Sync reading progress only from recent listening sessions. Finished, unread,
+  # and stale items are reconciled for ownership without creating or changing
+  # reads. Ownership marking is unaffected. The environment value
+  # SYNC_ACTIVE_PROGRESS_ONLY and this YAML value seed the single-user profile
+  # during migration; existing profiles use their stored setting.
+  active_progress_only: false
   # Days to reuse ownership confirmations (default: 30). Set 0 to check every
   # time ownership is processed. Environment: SYNC_OWNERSHIP_RECHECK_DAYS.
   ownership_recheck_days: 30

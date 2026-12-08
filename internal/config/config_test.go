@@ -340,3 +340,32 @@ func TestOwnershipRecheckDaysDefaultsAndLoadsOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveProgressOnlyDefaultsAndLoadsOverrides(t *testing.T) {
+	t.Setenv("SYNC_ACTIVE_PROGRESS_ONLY", "")
+	cfg, err := LoadForTool("")
+	require.NoError(t, err)
+	assert.False(t, cfg.Sync.ActiveProgressOnly, "the default must keep existing behavior")
+
+	for _, test := range []struct {
+		name string
+		yaml string
+		env  string
+		want bool
+	}{
+		{name: "yaml value", yaml: "sync:\n  active_progress_only: true\n", want: true},
+		{name: "yaml explicit false", yaml: "sync:\n  active_progress_only: false\n", want: false},
+		{name: "environment enables", yaml: "sync:\n  active_progress_only: false\n", env: "true", want: true},
+		{name: "environment disables", yaml: "sync:\n  active_progress_only: true\n", env: "false", want: false},
+		{name: "missing keeps default", yaml: "sync:\n  incremental: true\n", want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("SYNC_ACTIVE_PROGRESS_ONLY", test.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			cfg, err := LoadForTool(path)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, cfg.Sync.ActiveProgressOnly)
+		})
+	}
+}

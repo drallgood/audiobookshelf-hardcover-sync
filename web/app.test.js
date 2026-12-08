@@ -3403,6 +3403,33 @@ test('profile edit keeps an explicit zero ownership interval and defaults legacy
     }
 });
 
+test('profile edit hydrates the active-progress-only checkbox and submits it', () => {
+    const previousDocument = global.document;
+    const fields = new Map();
+    global.document = {
+        getElementById(id) {
+            if (!fields.has(id)) fields.set(id, { style: {} });
+            return fields.get(id);
+        }
+    };
+    try {
+        const app = createApp();
+        app.currentEditUser = {
+            profile: { id: 'owned', name: 'Owned' },
+            audiobookshelf_url: 'https://abs.example',
+            sync_config: {}
+        };
+        app.showEditModal();
+        assert.equal(fields.get('edit-active-progress-only').checked, false);
+
+        app.currentEditUser.sync_config = { active_progress_only: true };
+        app.showEditModal();
+        assert.equal(fields.get('edit-active-progress-only').checked, true);
+    } finally {
+        global.document = previousDocument;
+    }
+});
+
 test('profile create and update submit the selected ownership interval, including zero', async () => {
     const previousFormData = global.FormData;
     const previousFetch = global.fetch;
@@ -3428,12 +3455,14 @@ test('profile create and update submit the selected ownership interval, includin
                 const targets = [{ library_name: 'Audiobooks', collection_name: 'Want to Read' }];
                 const aliases = { 17: ['1338589016', 'B07T6BQV2L'] };
                 await app[method]({ target: { id: 'owned', ownership_recheck_days: String(days),
+                    active_progress_only: days === 7 ? 'on' : null,
                     collection_mode: mode, collection_newest_first: 'on', list_sources: JSON.stringify(lists),
                     collection_targets: days === 0 ? 'Audiobooks:Want to Read' : JSON.stringify(targets),
                     collection_aliases: JSON.stringify(aliases), reset() {} } });
                 const { sync_config: config } = requests.find(body => body.sync_config);
                 assert.equal(config.ownership_recheck_days, days);
                 assert.equal(Object.hasOwn(config, 'sync_interval'), false);
+                assert.equal(config.active_progress_only, days === 7);
                 assert.equal(config.sync_collections, mode !== 'off');
                 assert.equal(config.collection_only, mode === 'only');
                 assert.equal(config.collection_newest_first, true);

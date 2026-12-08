@@ -877,6 +877,9 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 		if syncConfig.syncOwnedSet || syncConfig.SyncOwned {
 			finalSyncConfig.SyncOwned = syncConfig.SyncOwned
 		}
+		if syncConfig.activeProgressOnlySet || syncConfig.ActiveProgressOnly {
+			finalSyncConfig.ActiveProgressOnly = syncConfig.ActiveProgressOnly
+		}
 		if syncConfig.includeEbooksSet || syncConfig.IncludeEbooks {
 			finalSyncConfig.IncludeEbooks = syncConfig.IncludeEbooks
 		}

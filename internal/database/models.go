@@ -125,6 +125,7 @@ type SyncConfigData struct {
 	SyncWantToRead       bool    `json:"sync_want_to_read"`
 	ProcessUnreadBooks   bool    `json:"process_unread_books"`
 	SyncOwned            bool    `json:"sync_owned"`
+	ActiveProgressOnly   bool    `json:"active_progress_only"`
 	OwnershipRecheckDays *int    `json:"ownership_recheck_days,omitempty"`
 	IncludeEbooks        bool    `json:"include_ebooks"`
 	DryRun               bool    `json:"dry_run"`
@@ -142,6 +143,7 @@ type SyncConfigData struct {
 	syncWantToReadSet        bool
 	processUnreadSet         bool
 	syncOwnedSet             bool
+	activeProgressOnlySet    bool
 	includeEbooksSet         bool
 	dryRunSet                bool
 	audnexusRegionSet        bool
@@ -175,6 +177,7 @@ func (s *SyncConfigData) UnmarshalJSON(data []byte) error {
 	s.syncWantToReadSet = false
 	s.processUnreadSet = false
 	s.syncOwnedSet = false
+	s.activeProgressOnlySet = false
 	s.includeEbooksSet = false
 	s.dryRunSet = false
 	s.audnexusRegionSet = false
@@ -194,6 +197,8 @@ func (s *SyncConfigData) UnmarshalJSON(data []byte) error {
 			s.processUnreadSet = true
 		case strings.EqualFold(name, "sync_owned"):
 			s.syncOwnedSet = true
+		case strings.EqualFold(name, "active_progress_only"):
+			s.activeProgressOnlySet = true
 		case strings.EqualFold(name, "include_ebooks"):
 			s.includeEbooksSet = true
 		case strings.EqualFold(name, "dry_run"):
@@ -223,6 +228,7 @@ func isTrackedSyncConfigField(name string) bool {
 		strings.EqualFold(name, "sync_want_to_read"),
 		strings.EqualFold(name, "process_unread_books"),
 		strings.EqualFold(name, "sync_owned"),
+		strings.EqualFold(name, "active_progress_only"),
 		strings.EqualFold(name, "include_ebooks"),
 		strings.EqualFold(name, "dry_run"),
 		strings.EqualFold(name, "audnexus_region"),
@@ -251,12 +257,14 @@ func (s SyncConfigData) IsEmpty() bool {
 		!s.SyncWantToRead &&
 		!s.ProcessUnreadBooks &&
 		!s.SyncOwned &&
+		!s.ActiveProgressOnly &&
 		!s.IncludeEbooks &&
 		!s.DryRun &&
 		!s.incrementalSet &&
 		!s.syncWantToReadSet &&
 		!s.processUnreadSet &&
 		!s.syncOwnedSet &&
+		!s.activeProgressOnlySet &&
 		s.OwnershipRecheckDays == nil &&
 		!s.includeEbooksSet &&
 		!s.dryRunSet &&

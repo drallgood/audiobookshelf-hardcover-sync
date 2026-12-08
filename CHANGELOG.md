@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Hardcover collection mirror**: Optionally sync Hardcover Want to Read and manual lists into Audiobookshelf collections. The mirror matches audiobooks already in the library and can run without updating reading progress.
+- **Active-progress-only sync**: The new per-profile `sync.active_progress_only` setting (`SYNC_ACTIVE_PROGRESS_ONLY`, web UI "Only sync active reading progress") writes reading progress only from recent listening sessions. Finished, unread, and stale items are reconciled for ownership without creating or changing reads. Ownership marking is independent of this setting. Defaults to `false`, so existing behavior is unchanged.
 
 ### Fixed
 

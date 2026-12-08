@@ -2848,6 +2848,7 @@ func (c *Client) getEdition(ctx context.Context, editionID string, useCache bool
 				asin
 				release_date
 				reading_format_id
+				audio_seconds
 				book_mappings {
 					external_id
 					platform { name }
@@ -2868,6 +2869,7 @@ func (c *Client) getEdition(ctx context.Context, editionID string, useCache bool
 			ASIN            *string `json:"asin"`
 			ReleaseDate     *string `json:"release_date"`
 			ReadingFormatID *int    `json:"reading_format_id"`
+			AudioSeconds    *int    `json:"audio_seconds"`
 			BookMappings    []struct {
 				ExternalID string `json:"external_id"`
 				Platform   struct {
@@ -2962,6 +2964,9 @@ func (c *Client) getEdition(ctx context.Context, editionID string, useCache bool
 	}
 	if edition.ReleaseDate != nil {
 		editionModel.ReleaseDate = *edition.ReleaseDate
+	}
+	if edition.AudioSeconds != nil {
+		editionModel.AudioSeconds = *edition.AudioSeconds
 	}
 	if edition.ReadingFormatID != nil {
 		editionModel.ReadingFormatID = strconv.Itoa(*edition.ReadingFormatID)

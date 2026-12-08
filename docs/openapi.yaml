@@ -257,6 +257,17 @@ components:
           type: boolean
         sync_owned:
           type: boolean
+        active_progress_only:
+          type: boolean
+          description: >-
+            Sync reading progress only from recent listening sessions. Finished,
+            unread, and stale items are reconciled for ownership without
+            creating or changing reads. Ownership marking is independent. The
+            YAML or environment value seeds the single-user profile during
+            migration; existing profiles use their stored value. An explicit
+            `false` disables it; omission from a partial update preserves the
+            saved value.
+          example: false
         include_ebooks:
           type: boolean
         dry_run:
@@ -1387,8 +1398,9 @@ paths:
                 `false` updates the boolean to false. Updating only
                 `sync_config.audnexus_region` preserves `sync_config.dry_run`.
                 Sending `null` for `incremental`, `sync_want_to_read`,
-                `process_unread_books`, `sync_owned`, `include_ebooks`,
-                `dry_run`, or `audnexus_region` is rejected with HTTP 400.
+                `process_unread_books`, `sync_owned`, `active_progress_only`,
+                `include_ebooks`, `dry_run`, or `audnexus_region` is rejected
+                with HTTP 400.
               properties:
                 audiobookshelf_url:
                   type: string
