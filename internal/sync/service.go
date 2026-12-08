@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audnex"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/collection"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/isbn"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
@@ -237,6 +239,10 @@ type SyncSnapshot struct {
 	OutcomeCounts             OutcomeCounts       `json:"outcome_counts"`
 	BookOutcomes              []BookOutcomeRecord `json:"book_outcomes"`
 	EditionActionsUnavailable bool                `json:"edition_actions_unavailable,omitempty"`
+	// Collection mirror results
+	CollectionResults []collection.TargetResult `json:"collection_results,omitempty"`
+	CollectionError   string                    `json:"collection_error,omitempty"`
+	CollectionOnly    bool                      `json:"collection_only,omitempty"`
 }
 
 // processBookOutcomeReporterKey carries a best-effort outcome callback through
@@ -359,6 +365,12 @@ type Service struct {
 	createdReadsThisRun map[int64]struct{}
 	createdReadsMutex   sync.Mutex
 	snapshotCheckpoint  func(SyncSnapshot) error
+	// Collection mirror service (optional, set by SetCollectionService)
+	collectionService *collection.Service
+	// Collection results for snapshot reporting
+	collectionResults []collection.TargetResult
+	collectionError   string
+	collectionOnly    bool
 }
 
 // hardcoverDailyQuotaPaused is intentionally optional for test clients and
@@ -386,6 +398,134 @@ func (s *Service) SetSnapshotCheckpoint(callback func(SyncSnapshot) error) {
 	s.runStateMutex.Lock()
 	s.snapshotCheckpoint = callback
 	s.runStateMutex.Unlock()
+}
+
+// SetCollectionService attaches the collection mirror service. Called by
+// MultiUserService.performSync and RunOneTimeSync after constructing the
+// collection service.
+func (s *Service) SetCollectionService(svc *collection.Service) {
+	s.collectionService = svc
+}
+
+// lockAndLoadState acquires the run's state lock before loading the latest state.
+// It keeps the resolved path active until release returns and prepares the
+// collection service to use the same state and checkpoint boundary.
+func (s *Service) lockAndLoadState() (func() error, error) {
+	stateLock, err := state.AcquireFileLock(s.statePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire sync state lock: %w", err)
+	}
+
+	configuredStatePath := s.statePath
+	s.statePath = stateLock.StatePath()
+	loadedState, err := state.LoadState(s.statePath)
+	if err != nil {
+		s.statePath = configuredStatePath
+		if closeErr := stateLock.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("failed to release sync state lock: %w", closeErr))
+		}
+		return nil, fmt.Errorf("failed to load state: %w", err)
+	}
+
+	s.state = loadedState
+	if s.collectionService != nil {
+		s.collectionService.RebindState(loadedState)
+		s.collectionService.SetSaveCheckpoint(func() error {
+			if s.dryRunEnabled() {
+				return nil
+			}
+			return s.state.Save(s.statePath)
+		})
+	}
+
+	return func() error {
+		defer func() { s.statePath = configuredStatePath }()
+		if err := stateLock.Close(); err != nil {
+			return fmt.Errorf("failed to release sync state lock: %w", err)
+		}
+		return nil
+	}, nil
+}
+
+func releaseStateOnReturn(release func() error, runErr *error) {
+	if closeErr := release(); closeErr != nil {
+		if *runErr != nil {
+			*runErr = errors.Join(*runErr, closeErr)
+		} else {
+			*runErr = closeErr
+		}
+	}
+}
+
+// SyncCollections performs only the collection mirror sync, bypassing
+// progress processing entirely. Used for collection-only mode.
+func (s *Service) SyncCollections(ctx context.Context) (err error) {
+	if s.collectionService == nil {
+		return fmt.Errorf("collection sync enabled but no collection service attached")
+	}
+
+	s.beginCollectionOnlyOutcomeRun()
+
+	defer func() {
+		if err == nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+		}
+		runState := RunPhaseCompleted
+		if err != nil {
+			runState = RunPhaseFailed
+			if errors.Is(err, context.Canceled) {
+				runState = RunPhaseCanceled
+			}
+		}
+		s.transitionRunPhase(runState, err)
+	}()
+
+	releaseState, lockErr := s.lockAndLoadState()
+	if lockErr != nil {
+		return lockErr
+	}
+	defer releaseStateOnReturn(releaseState, &err)
+
+	// Transition to running before doing work.
+	if !s.transitionRunPhase(RunPhaseRunning, nil) {
+		return context.Canceled
+	}
+	if checkpointErr := s.checkpointSnapshot(); checkpointErr != nil {
+		return fmt.Errorf("%w before processing: %w", errSnapshotCheckpoint, checkpointErr)
+	}
+
+	collResult, collErr := s.collectionService.Sync(ctx)
+	s.recordCollectionResult(collResult, collErr)
+	if collErr != nil {
+		err = collErr
+	}
+	if ctxErr := ctx.Err(); err == nil && ctxErr != nil {
+		err = ctxErr
+	}
+
+	if err == nil {
+		if !s.transitionRunPhase(RunPhaseFinalizing, nil) {
+			return context.Canceled
+		}
+		if checkpointErr := s.checkpointSnapshot(); checkpointErr != nil {
+			return fmt.Errorf("%w before finalization: %w", errSnapshotCheckpoint, checkpointErr)
+		}
+	}
+
+	if !s.dryRunEnabled() && s.state != nil {
+		if saveErr := s.state.Save(s.statePath); saveErr != nil {
+			stateErr := fmt.Errorf("failed to save final sync state: %w", saveErr)
+			if err != nil {
+				err = errors.Join(err, stateErr)
+			} else {
+				err = stateErr
+			}
+		}
+	}
+
+	return err
 }
 
 // RequestCancellation atomically reserves cancellation against lifecycle
@@ -550,6 +690,14 @@ func retryableAudiobookASINLookup(book models.AudiobookshelfBook, err error) boo
 // and outcome data are protected by the run-state lock and can be published as
 // one coherent snapshot.
 func (s *Service) beginOutcomeRun() {
+	s.beginOutcomeRunMode(false)
+}
+
+func (s *Service) beginCollectionOnlyOutcomeRun() {
+	s.beginOutcomeRunMode(true)
+}
+
+func (s *Service) beginOutcomeRunMode(collectionOnly bool) {
 	now := time.Now().UTC()
 	s.runStateMutex.Lock()
 	defer s.runStateMutex.Unlock()
@@ -578,6 +726,9 @@ func (s *Service) beginOutcomeRun() {
 	s.attentionCandidates = make(map[string]mismatch.BookMismatch)
 	s.libraryCandidateTotals = make(map[string]int)
 	s.booksTotal = 0
+	s.collectionResults = nil
+	s.collectionError = ""
+	s.collectionOnly = collectionOnly
 }
 
 func isTerminalRunPhase(phase RunPhase) bool {
@@ -1158,6 +1309,44 @@ func (s *Service) dryRunEnabled() bool {
 	return s.config != nil && s.config.Sync.DryRun
 }
 
+func cloneCollectionResults(results []collection.TargetResult) []collection.TargetResult {
+	if results == nil {
+		return nil
+	}
+	cloned := make([]collection.TargetResult, len(results))
+	for i, result := range results {
+		cloned[i] = result
+		cloned[i].Added = slices.Clone(result.Added)
+		cloned[i].Removed = slices.Clone(result.Removed)
+		cloned[i].OrderedIDs = slices.Clone(result.OrderedIDs)
+		if result.Ambiguous != nil {
+			cloned[i].Ambiguous = make([]collection.AmbiguousEntry, len(result.Ambiguous))
+			for j, entry := range result.Ambiguous {
+				cloned[i].Ambiguous[j] = entry
+				cloned[i].Ambiguous[j].ABSItemIDs = slices.Clone(entry.ABSItemIDs)
+			}
+		}
+	}
+	return cloned
+}
+
+func (s *Service) recordCollectionResult(result *collection.SyncResult, runErr error) {
+	var results []collection.TargetResult
+	collectionError := ""
+	if result != nil {
+		results = cloneCollectionResults(result.Targets)
+		collectionError = result.Error
+	}
+	if collectionError == "" && runErr != nil {
+		collectionError = runErr.Error()
+	}
+
+	s.runStateMutex.Lock()
+	s.collectionResults = results
+	s.collectionError = collectionError
+	s.runStateMutex.Unlock()
+}
+
 // GetSnapshot returns one race-safe deep copy of the current run.
 func (s *Service) GetSnapshot() SyncSnapshot {
 	snapshot := SyncSnapshot{
@@ -1188,6 +1377,9 @@ func (s *Service) GetSnapshot() SyncSnapshot {
 		record := s.outcomeRecords[bookID]
 		snapshot.BookOutcomes = append(snapshot.BookOutcomes, record)
 	}
+	snapshot.CollectionResults = cloneCollectionResults(s.collectionResults)
+	snapshot.CollectionError = s.collectionError
+	snapshot.CollectionOnly = s.collectionOnly
 	sanitizeSnapshotAudiobookshelfURLs(&snapshot)
 	return snapshot
 }
@@ -1214,6 +1406,8 @@ func (s *Service) GetSnapshotStatus() SyncSnapshot {
 		ProcessedSoFar:      processedCount,
 		UnattemptedCount:    unattemptedCount(s.booksTotal, processedCount),
 		OutcomeCounts:       s.outcomeCounts,
+		CollectionError:     s.collectionError,
+		CollectionOnly:      s.collectionOnly,
 	}
 }
 
@@ -1601,31 +1795,11 @@ func (s *Service) Sync(ctx context.Context) (err error) {
 	// Load state only after acquiring the sidecar lock and hold it through all
 	// per-book checkpoints and the final save. This prevents another CLI or web
 	// process from loading the same old snapshot and overwriting this run.
-	stateLock, lockErr := state.AcquireFileLock(s.statePath)
+	releaseState, lockErr := s.lockAndLoadState()
 	if lockErr != nil {
-		return fmt.Errorf("failed to acquire sync state lock: %w", lockErr)
+		return lockErr
 	}
-	// Every checkpoint and final save must use the target resolved when the
-	// lock was acquired, even if the configured symlink changes during sync.
-	configuredStatePath := s.statePath
-	s.statePath = stateLock.StatePath()
-	defer func() {
-		if closeErr := stateLock.Close(); closeErr != nil {
-			wrapped := fmt.Errorf("failed to release sync state lock: %w", closeErr)
-			if err != nil {
-				err = errors.Join(err, wrapped)
-			} else {
-				err = wrapped
-			}
-		}
-	}()
-	defer func() { s.statePath = configuredStatePath }()
-
-	loadedState, loadErr := state.LoadState(s.statePath)
-	if loadErr != nil {
-		return fmt.Errorf("failed to load state: %w", loadErr)
-	}
-	s.state = loadedState
+	defer releaseStateOnReturn(releaseState, &err)
 
 	// Mismatches are collected in the run-local collector and exported below.
 
@@ -1871,31 +2045,8 @@ func (s *Service) Sync(ctx context.Context) (err error) {
 		err = fmt.Errorf("one or more libraries could not be synchronized: %w", libraryRunError)
 	}
 
-	// A cancellation observed before persistence must not be reported as a
-	// completed finalization. Later persistence failures still transition the
-	// run from finalizing to failed and retain the partial outcome snapshot.
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
-	}
-	if !s.transitionRunPhase(RunPhaseFinalizing, nil) {
-		return context.Canceled
-	}
-	if checkpointErr := s.checkpointSnapshot(); checkpointErr != nil {
-		return fmt.Errorf("%w before finalization: %w", errSnapshotCheckpoint, checkpointErr)
-	}
-
-	// Save only this run's mismatches. The collector serializes the shared
-	// output-directory cleanup/write lifecycle across profile runs.
-	if err := s.mismatchCollector.SaveToFile(ctx, s.hardcover, "", s.config); err != nil {
-		s.log.Error("Failed to save mismatch files", map[string]interface{}{
-			"error": err,
-		})
-		// Don't return error here as the sync itself completed successfully
-	}
-
-	// Update and save the state only after a real sync. Dry-run mutation
-	// wrappers return successful no-ops, so persisting this in-memory state
-	// would incorrectly mark skipped Hardcover mutations as applied.
+	// Save progress state before collection phase so collections see
+	// committed progress and collection failure cannot overwrite it.
 	if !s.config.Sync.DryRun {
 		if saveErr := s.state.Save(s.statePath); saveErr != nil {
 			s.log.Error("Failed to save sync state", map[string]interface{}{
@@ -1921,6 +2072,38 @@ func (s *Service) Sync(ctx context.Context) (err error) {
 		}
 	} else {
 		s.log.Info("[DRY-RUN] Skipping persistent cache saves", nil)
+	}
+
+	// Collection phase (runs after progress save, while still in running
+	// so RequestCancellation remains effective).
+	if s.collectionService != nil && s.config.Sync.Collections.Enabled {
+		collResult, collErr := s.collectionService.Sync(ctx)
+		s.recordCollectionResult(collResult, collErr)
+		if collErr != nil {
+			s.log.Error("Collection sync failed", map[string]interface{}{"error": collErr.Error()})
+		}
+	}
+
+	// A cancellation observed before persistence must not be reported as a
+	// completed finalization. Later persistence failures still transition the
+	// run from finalizing to failed and retain the partial outcome snapshot.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if !s.transitionRunPhase(RunPhaseFinalizing, nil) {
+		return context.Canceled
+	}
+	if checkpointErr := s.checkpointSnapshot(); checkpointErr != nil {
+		return fmt.Errorf("%w before finalization: %w", errSnapshotCheckpoint, checkpointErr)
+	}
+
+	// Save only this run's mismatches. The collector serializes the shared
+	// output-directory cleanup/write lifecycle across profile runs.
+	if err := s.mismatchCollector.SaveToFile(ctx, s.hardcover, "", s.config); err != nil {
+		s.log.Error("Failed to save mismatch files", map[string]interface{}{
+			"error": err,
+		})
+		// Don't return error here as the sync itself completed successfully
 	}
 
 	if ctxErr := ctx.Err(); ctxErr != nil {

@@ -323,6 +323,40 @@ entries. `sync_want_to_read` separately enables setting matched books to
 **Want to Read**. With unread processing disabled, sync skips these books before
 matching, regardless of the want-to-read setting.
 
+### Mirror Hardcover lists to Audiobookshelf collections
+
+Collection mirroring is off by default. It reads Hardcover and updates manual
+collections in Audiobookshelf. It only adds books you already have in the
+configured library. It keeps manually added members and removes only members
+that the mirror added and can verify have left the source list.
+
+- Use `sync.collections.targets` for Hardcover Want to Read. Set
+  `sync.collections.newest_first` to put the most recent Hardcover additions
+  first. Otherwise, sync retains the order of existing members.
+- Use `sync.collections.list_sources` for lists you own. Each source needs
+  `list_id`, `library_name`, and `collection_name`. Save your order in
+  Hardcover. A temporary sort does not change the saved positions.
+- Set `sync.collections.enabled` to mirror collections alongside progress.
+  Set `sync.collections.only` to mirror collections without updating progress.
+  Neither setting changes `sync_want_to_read`, which sends unread books in the
+  other direction.
+
+In the web UI, choose a mode under **Hardcover collection sync** in the profile
+form. Set the Want to Read targets and add manual lists if needed. If Hardcover
+and Audiobookshelf use different ASINs for a verified recording, enter the pair
+under **Verified ASIN aliases**. The profile API exposes the same settings as
+`sync_collections`, `collection_only`, `collection_newest_first`,
+`collection_targets`, `list_sources`, and `collection_aliases`.
+
+Run in dry-run mode first. Open **View Details**, then **Collection Sync**, to
+check the proposed changes before allowing writes. Use one writer per collection.
+
+Deleting a profile or clearing all of its targets releases that profile's
+reservations. A profile whose saved settings disable collection sync is treated
+as inactive, so another profile can replace its claims. If a profile was removed
+outside the app, delete its entry from `<data_dir>/collection-ownership.json` and
+restart the service.
+
 Synced and already-current books show a plain `Match method:` label:
 
 | Label | Meaning |
