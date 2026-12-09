@@ -3373,7 +3373,6 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 		// policy is enabled. Preserve legacy flag-off behavior otherwise.
 		if s.config.Sync.ActiveProgressOnly && !ownershipReconciled {
 			s.reconcileBookOwnership(ctx, hcBook, book)
-			ownershipReconciled = true
 		}
 		return ErrSkippedBook
 	}
