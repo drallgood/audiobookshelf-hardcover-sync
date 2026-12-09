@@ -4457,15 +4457,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 		}
 		return read != nil && read.EditionID != nil && *read.EditionID == *targetEditionID
 	}
-	normalizeProgress := func(progress float64) float64 {
-		if progress > 1.0 {
-			return progress / 100.0
-		}
-		if progress < 0 {
-			return 0
-		}
-		return progress
-	}
+	normalizeProgress := normalizeProgressFraction
 
 	priorState, priorStateExists := s.state.GetBookState(stateKey)
 	if !priorStateExists {

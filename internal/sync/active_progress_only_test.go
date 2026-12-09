@@ -207,6 +207,43 @@ func TestActiveProgressOnlyUnreadIsNotWantToRead(t *testing.T) {
 	assert.Equal(t, OutcomeSynced, recordedOutcome(svc, book.ID).Outcome)
 }
 
+// TestActiveProgressOnlyUnreadMarksWantToRead confirms the active-progress
+// policy still allows the existing status-only Want to Read path for a
+// genuinely unread item when that setting is enabled. No read is created.
+func TestActiveProgressOnlyUnreadMarksWantToRead(t *testing.T) {
+	svc, client := createTestService()
+	enableActiveProgressOnly(svc)
+	svc.config.Sync.SyncWantToRead = true
+	svc.config.Sync.ProcessUnreadBooks = true
+	svc.audiobookshelf = &MockAudiobookshelfClient{}
+	svc.audiobookshelf.(*MockAudiobookshelfClient).On("GetListeningSessions", mock.Anything, mock.Anything).
+		Return([]models.AudiobookshelfListeningSession{}, nil).Maybe()
+
+	book := activeProgressBook("unread-want-to-read")
+	book.Progress.CurrentTime = 0
+	book.Progress.IsFinished = false
+
+	svc.hardcover = &associationLookupClient{
+		MockHardcoverClient: client,
+		result: &hardcover.ASINLookupResult{
+			Book:      &models.HardcoverBook{ID: "901", EditionID: "902"},
+			MatchKind: hardcover.ASINMatchEditionASIN,
+		},
+	}
+	svc.findExistingUserBookForBookFunc = func(context.Context, int64) (int64, error) { return 903, nil }
+	client.On("GetEdition", mock.Anything, "902").Return(&models.Edition{ID: "902", BookID: "901", ReadingFormatID: "2"}, nil).Maybe()
+	client.On("CheckBookOwnership", mock.Anything, 901).Return(true, nil).Maybe()
+	client.On("GetUserBook", mock.Anything, "903").Return(&models.HardcoverBook{ID: "901", UserBookID: "903", EditionID: "902", BookStatusID: 1}, nil).Maybe()
+	client.On("UpdateUserBookStatus", mock.Anything, hardcover.UpdateUserBookStatusInput{ID: 903, StatusID: 1}).Return(nil).Once()
+
+	up := &models.AudiobookshelfUserProgress{ID: activeProgressTestUser}
+	require.NoError(t, svc.processBook(context.Background(), book, up))
+
+	client.AssertCalled(t, "UpdateUserBookStatus", mock.Anything, hardcover.UpdateUserBookStatusInput{ID: 903, StatusID: 1})
+	client.AssertNotCalled(t, "InsertUserBookRead", mock.Anything, mock.Anything)
+	client.AssertNotCalled(t, "UpdateUserBookRead", mock.Anything, mock.Anything)
+}
+
 // TestActiveProgressOnlyExistingOpenReadAdvances confirms an existing unfinished
 // read on the verified edition advances its progress_seconds only, with no date,
 // status, or edition change.

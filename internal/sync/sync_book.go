@@ -133,6 +133,18 @@ func readMatchesVerifiedEdition(read *hardcover.UserBookRead, targetEditionID in
 	return read != nil && read.EditionID != nil && *read.EditionID == targetEditionID
 }
 
+// normalizeProgressFraction converts legacy percentage values to the canonical
+// 0.0-1.0 fraction used by Hardcover reads.
+func normalizeProgressFraction(progress float64) float64 {
+	if progress > 1.0 {
+		return progress / 100.0
+	}
+	if progress < 0 {
+		return 0
+	}
+	return progress
+}
+
 // readProgressSeconds returns a read's position in seconds. A read with no
 // progress_seconds may carry a fraction in Progress; convert that fraction with
 // the audiobook duration. When neither value gives a verified position, the
@@ -147,16 +159,14 @@ func readProgressSeconds(read *hardcover.UserBookRead, duration float64) (float6
 	if read.Progress < 0 || duration <= 0 {
 		return 0, false
 	}
-	if read.Progress == 0 {
+	progress := normalizeProgressFraction(read.Progress)
+	if progress > 1.0 {
+		return 0, false
+	}
+	if progress == 0 {
 		return 0, true
 	}
-	if read.Progress <= 1 {
-		return read.Progress * duration, true
-	}
-	if read.Progress <= 100 {
-		return (read.Progress / 100) * duration, true
-	}
-	return 0, false
+	return progress * duration, true
 }
 
 // activeProgressThresholdSeconds mirrors the legacy minimum update threshold:
@@ -572,12 +582,12 @@ func (s *Service) decideActiveProgress(
 		return activeProgressDecision{}
 	}
 
-	// Unread items are never created or marked Want to Read from progress.
-	// Matching may still have run for ownership or attention, and the caller's
-	// ownership work is preserved.
+	// Unread items never create or advance a reading read from imported
+	// progress. They may still use the existing status-only Want to Read path;
+	// that path creates no read and respects the existing unread settings.
 	if book.Progress.CurrentTime <= 0 && !evidence.HasProgress {
 		if targetStatus == "WANT_TO_READ" {
-			setOutcomeForActiveProgress(ctx, OutcomeSkipped, "active progress only: unread item is not marked Want to Read")
+			return activeProgressDecision{Allow: true}
 		}
 		return activeProgressDecision{}
 	}
