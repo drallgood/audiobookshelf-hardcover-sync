@@ -41,6 +41,7 @@ audiobookshelf:
 hardcover:
   token: "hc-token"
 sync:
+  sync_interval: "2h"
   ownership_recheck_days: 0
 `), 0o600))
 
@@ -54,6 +55,8 @@ sync:
 	require.NotNil(t, profile.SyncConfig.OwnershipRecheckDays)
 	require.Equal(t, 0, *profile.SyncConfig.OwnershipRecheckDays,
 		"an explicit zero must survive single-user profile migration")
+	require.Empty(t, profile.SyncConfig.SyncInterval,
+		"the global sync interval must not be copied into the default profile")
 	require.False(t, profile.SyncConfig.SyncCollections, "legacy normal configs must keep collection sync disabled")
 	require.False(t, profile.SyncConfig.CollectionOnly)
 	require.False(t, profile.SyncConfig.CollectionNewestFirst)

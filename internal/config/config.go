@@ -724,8 +724,9 @@ func loadFromEnv(cfg *Config) {
 	if logFormat := os.Getenv("LOG_FORMAT"); logFormat != "" {
 		cfg.Logging.Format = logFormat
 	}
-	if syncInterval := os.Getenv("SYNC_INTERVAL"); syncInterval != "" {
-		if d, err := time.ParseDuration(syncInterval); err == nil {
+	// The canonical SYNC_SYNC_INTERVAL is read after the legacy SYNC_INTERVAL alias, so it wins when both are set.
+	for _, key := range []string{"SYNC_INTERVAL", "SYNC_SYNC_INTERVAL"} {
+		if d, err := time.ParseDuration(os.Getenv(key)); err == nil {
 			cfg.Sync.SyncInterval = d
 		}
 	}

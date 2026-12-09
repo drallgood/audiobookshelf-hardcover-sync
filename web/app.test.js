@@ -3433,6 +3433,7 @@ test('profile create and update submit the selected ownership interval, includin
                     collection_aliases: JSON.stringify(aliases), reset() {} } });
                 const { sync_config: config } = requests.find(body => body.sync_config);
                 assert.equal(config.ownership_recheck_days, days);
+                assert.equal(Object.hasOwn(config, 'sync_interval'), false);
                 assert.equal(config.sync_collections, mode !== 'off');
                 assert.equal(config.collection_only, mode === 'only');
                 assert.equal(config.collection_newest_first, true);

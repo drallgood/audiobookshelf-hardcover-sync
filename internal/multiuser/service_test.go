@@ -1914,6 +1914,17 @@ func TestProfileConfigAudnexusRegionFallsBackToGlobalConfig(t *testing.T) {
 		"a profile's own region preference should win over the global fallback")
 }
 
+func TestProfileConfigIgnoresLegacySyncInterval(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Sync.SyncInterval = 2 * time.Hour
+
+	profile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "legacy-interval-profile"},
+		SyncConfig: database.SyncConfigData{SyncInterval: "6h"},
+	}
+	require.Equal(t, 2*time.Hour, service.createProfileSpecificConfig(profile).Sync.SyncInterval)
+}
+
 func TestProfileOwnershipRecheckDaysDefaultZeroAndValidation(t *testing.T) {
 	service, _ := newStatusLookupService(t)
 	const legacyID = "ownership-recheck-legacy"

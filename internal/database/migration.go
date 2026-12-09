@@ -108,7 +108,6 @@ func (m *MigrationManager) MigrateFromSingleUserConfig(configPath string) error 
 			Include: cfg.Sync.Libraries.Include,
 			Exclude: cfg.Sync.Libraries.Exclude,
 		},
-		SyncInterval:          cfg.Sync.SyncInterval.String(),
 		MinimumProgress:       cfg.Sync.MinimumProgress,
 		SyncWantToRead:        cfg.Sync.SyncWantToRead,
 		ProcessUnreadBooks:    cfg.Sync.ProcessUnreadBooks,
