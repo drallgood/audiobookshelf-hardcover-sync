@@ -699,7 +699,9 @@ func (c *Client) GetLibraryItemsPaged(ctx context.Context, libraryID string, lim
 
 // listeningSessionsResponse is the paginated envelope of
 // GET /api/me/listening-sessions. Sessions are sorted newest first and the
-// endpoint serves them in pages of itemsPerPage.
+// endpoint serves them in pages of itemsPerPage. Captured against
+// Audiobookshelf 2.37.1: page is zero-based, echoes the requested page, and
+// since is ignored.
 type listeningSessionsResponse struct {
 	Sessions     []models.AudiobookshelfListeningSession `json:"sessions"`
 	Total        flexibleInt                             `json:"total"`
@@ -792,6 +794,11 @@ func (c *Client) GetListeningSessions(ctx context.Context, since time.Time) ([]m
 		if int(envelope.Page) != page {
 			return nil, fmt.Errorf("page mismatch: requested %d, got %d", page, int(envelope.Page))
 		}
+
+		log.Debug("Fetched listening sessions page", map[string]interface{}{
+			"page": page, "count": len(envelope.Sessions),
+			"total": int(envelope.Total), "itemsPerPage": int(envelope.ItemsPerPage),
+		})
 
 		// Sessions arrive newest first. Keep the ones in range and stop
 		// once a page is wholly older than the cutoff.

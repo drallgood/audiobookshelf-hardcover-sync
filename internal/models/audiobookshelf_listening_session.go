@@ -3,6 +3,8 @@ package models
 // AudiobookshelfListeningSession represents one listening session returned
 // by the Audiobookshelf /api/me/listening-sessions endpoint. Sessions are
 // sorted newest first. StartedAt and UpdatedAt are Unix milliseconds.
+// This endpoint's projection omits progress and isFinished; callers that
+// need the book's completion state must use GetUserProgress.
 type AudiobookshelfListeningSession struct {
 	ID            string                        `json:"id"`
 	UserID        string                        `json:"userId"`
