@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Hardcover collection mirror**: Optionally sync Hardcover Want to Read and manual lists into Audiobookshelf collections. The mirror matches audiobooks already in the library and can run without updating reading progress.
 
+### Fixed
+
+- **Audiobookshelf listening-session decoding**: decode the paginated `/api/me/listening-sessions` envelope into typed session records and preserve session timestamps. This adds the client API for the session-based progress follow-up; production callers are unchanged for now.
+
 ### Security
 
 - **The web UI is now always reachable**: since the server always runs and authentication is disabled by default, deployments that previously ran headless now expose the profile API/UI on `server.port`. A startup warning is logged while authentication is disabled; enable `authentication.enabled` or restrict network access before exposing the port. See the migration guide.
