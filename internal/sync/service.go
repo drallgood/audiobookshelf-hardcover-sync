@@ -364,7 +364,17 @@ type Service struct {
 	// Per-run guard to prevent duplicate read inserts
 	createdReadsThisRun map[int64]struct{}
 	createdReadsMutex   sync.Mutex
-	snapshotCheckpoint  func(SyncSnapshot) error
+	// activeProgressWindow is the playback window used when the active_progress_only
+	// policy needs fresh session evidence. It is the longer of 24 hours and the
+	// effective profile sync interval.
+	activeProgressWindow time.Duration
+	// listeningSessionWindow caches the ABS listening-session window fetched
+	// for the current run. It is nil until the policy first needs it.
+	listeningSessionWindow     []models.AudiobookshelfListeningSession
+	listeningSessionWindowErr  error
+	listeningSessionWindowFetc bool
+	listeningSessionWindowMu   sync.Mutex
+	snapshotCheckpoint         func(SyncSnapshot) error
 	// Collection mirror service (optional, set by SetCollectionService)
 	collectionService *collection.Service
 	// Collection results for snapshot reporting
@@ -563,6 +573,7 @@ func NewServiceWithRunIdentity(absClient *audiobookshelf.Client, hcClient Hardco
 		hardcover:              hcClient,
 		config:                 cfg,
 		log:                    logger.Get(),
+		activeProgressWindow:   activeProgressWindow(cfg),
 		statePath:              cfg.Sync.StateFile,
 		lastProgressUpdates:    make(map[string]progressUpdateInfo),
 		userBookCache:          NewPersistentUserBookCache(cfg.Paths.CacheDir),
@@ -698,6 +709,7 @@ func (s *Service) beginCollectionOnlyOutcomeRun() {
 }
 
 func (s *Service) beginOutcomeRunMode(collectionOnly bool) {
+	s.resetListeningSessionWindow()
 	now := time.Now().UTC()
 	s.runStateMutex.Lock()
 	defer s.runStateMutex.Unlock()
@@ -2369,6 +2381,20 @@ func (s *Service) enhanceBookProgressFromUserData(book *models.AudiobookshelfBoo
 	return log
 }
 
+// reconcileSavedAssociationOwnership reconciles ownership for an item from its
+// saved association when active_progress_only is enabled. It is used by the
+// early skip guards so ownership is independent of reading-progress decisions.
+func (s *Service) reconcileSavedAssociationOwnership(ctx context.Context, book models.AudiobookshelfBook) {
+	if !s.config.Sync.ActiveProgressOnly || !s.config.Sync.SyncOwned {
+		return
+	}
+	saved := s.savedAssociationHardcoverBook(book)
+	if saved == nil {
+		return
+	}
+	s.reconcileBookOwnership(ctx, saved, book)
+}
+
 // savedAssociationHardcoverBook returns the Hardcover book and edition saved for
 // an item when its association still matches the Audiobookshelf identifiers. It
 // makes no Hardcover request and returns nil when there is no usable match.
@@ -2576,7 +2602,11 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 		}
 	}
 	targetStatus := s.determineBookStatus(progress, book.Progress.IsFinished, book.Progress.FinishedAt)
-	if isFinishedWithoutFinishedAt(targetStatus, book.Progress.IsFinished, book.Progress.FinishedAt) {
+	// Active-progress mode must reach the listening-session policy even when
+	// ownership is disabled. For an undated finished book, still allow matching;
+	// the active policy will suppress every reading-state write.
+	activeDiscovery := s.config.Sync.ActiveProgressOnly
+	if isFinishedWithoutFinishedAt(targetStatus, book.Progress.IsFinished, book.Progress.FinishedAt) && !activeDiscovery {
 		bookProcessed = false
 		setOutcome(OutcomeSkipped, "finished book has no Audiobookshelf finished_at")
 		bookLog.Warn("Skipping Hardcover matching because Audiobookshelf finished_at is missing", nil)
@@ -2588,7 +2618,7 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 	// doesn't spend API capacity (or create mismatch records) on books this
 	// profile has opted out of processing.
 	// Don't skip finished books even if CurrentTime is 0 (they have progress=1.0).
-	if book.Progress.CurrentTime <= 0 && !s.config.Sync.ProcessUnreadBooks && !book.Progress.IsFinished {
+	if book.Progress.CurrentTime <= 0 && !s.config.Sync.ProcessUnreadBooks && !book.Progress.IsFinished && !activeDiscovery {
 		bookLog.Debug("Skipping unstarted book before Hardcover lookup", map[string]interface{}{
 			"current_time": book.Progress.CurrentTime,
 			"book_id":      book.ID,
@@ -2599,7 +2629,7 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 	}
 
 	// Early filtering for incremental sync - check if book needs syncing
-	if s.config.Sync.Incremental && !hadPendingDateRestoration {
+	if !s.config.Sync.ActiveProgressOnly && s.config.Sync.Incremental && !hadPendingDateRestoration {
 		// Re-resolve association-free audiobooks before trusting a checkpoint.
 		// Identifier matches keep progress checkpoints so an unchanged, freshly
 		// resolved edition can skip writes at the post-match guard. A fallback
@@ -2654,6 +2684,9 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 					matchMethod = savedAssociationMatchMethod(association)
 				}
 			}
+			// Ownership is independent of reading progress. Reconcile it from the
+			// saved association before the incremental no-change skip.
+			s.reconcileSavedAssociationOwnership(ctx, book)
 			setOutcome(OutcomeAlreadyCurrent, "incremental state is current")
 			return nil
 		}
@@ -2673,13 +2706,16 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 	// Ebooks keep the later post-match skip because their verified match and
 	// ownership are saved even when the item is not synced. A saved match is shown
 	// when one exists.
-	if book.ReadingFormat() == models.ReadingFormatAudiobook && progress < s.config.Sync.MinimumProgress && progress > 0 {
+	if !s.config.Sync.ActiveProgressOnly && book.ReadingFormat() == models.ReadingFormatAudiobook && progress < s.config.Sync.MinimumProgress && progress > 0 {
 		bookLog.Debug("Skipping audiobook below minimum progress before Hardcover lookup", map[string]interface{}{
 			"progress":         progress,
 			"minimum_progress": s.config.Sync.MinimumProgress,
 		})
 		bookProcessed = false
 		hcBook = s.savedAssociationHardcoverBook(book)
+		// Ownership is independent of reading progress. Reconcile it from the
+		// saved association before the below-minimum skip.
+		s.reconcileSavedAssociationOwnership(ctx, book)
 		setOutcome(OutcomeSkipped, "below minimum progress threshold")
 		return nil
 	}
@@ -3016,7 +3052,7 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 	})
 
 	// Check if we should skip this book based on incremental sync
-	if s.config.Sync.Incremental && !postMatchVerificationFailed && !hadPendingDateRestoration {
+	if !s.config.Sync.ActiveProgressOnly && s.config.Sync.Incremental && !postMatchVerificationFailed && !hadPendingDateRestoration {
 		// Calculate current progress
 		currentProgress := 0.0
 		if book.Media.Duration > 0 {
@@ -3064,6 +3100,9 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 					"current_status":   currentStatus,
 				})
 				bookProcessed = false // Explicitly mark as not processed when skipping due to no changes
+				// Ownership is independent of reading progress. Reconcile it from
+				// the saved association before the incremental no-change skip.
+				s.reconcileSavedAssociationOwnership(ctx, book)
 				setOutcome(OutcomeAlreadyCurrent, "incremental state is current")
 				return nil
 			}
@@ -3092,7 +3131,7 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 	bookLog.Debug("Calculated book progress", nil)
 
 	// Skip books below minimum progress threshold
-	if !postMatchVerificationFailed && progress < s.config.Sync.MinimumProgress && progress > 0 {
+	if !s.config.Sync.ActiveProgressOnly && !postMatchVerificationFailed && progress < s.config.Sync.MinimumProgress && progress > 0 {
 		bookLog.Debug("Progress below minimum threshold, skipping update", map[string]interface{}{
 			"progress":         progress,
 			"minimum_progress": s.config.Sync.MinimumProgress,
@@ -3102,7 +3141,7 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 		return nil
 	}
 
-	if !postMatchVerificationFailed && targetStatus == "" {
+	if !s.config.Sync.ActiveProgressOnly && !postMatchVerificationFailed && targetStatus == "" {
 		setOutcome(OutcomeSkipped, "no Hardcover status required for current progress")
 		return nil
 	}
@@ -3265,6 +3304,9 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 				})
 			}
 		}
+		// Ownership is independent of reading progress. Reconcile it from the
+		// saved association before the lookup-failure skip.
+		s.reconcileSavedAssociationOwnership(ctx, book)
 		return ErrSkippedBook // Skip this book but continue with others
 	}
 
@@ -3326,6 +3368,11 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 					"progress": progressPct,
 				})
 			}
+		}
+		// Ownership is independent of reading progress when the active-progress
+		// policy is enabled. Preserve legacy flag-off behavior otherwise.
+		if s.config.Sync.ActiveProgressOnly && !ownershipReconciled {
+			s.reconcileBookOwnership(ctx, hcBook, book)
 		}
 		return ErrSkippedBook
 	}
@@ -3401,6 +3448,9 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 				})
 			}
 		}
+		// Ownership is independent of reading progress. Reconcile it from the
+		// saved association before the not-found skip.
+		s.reconcileSavedAssociationOwnership(ctx, book)
 		bookProcessed = false
 		return nil
 	}
@@ -3477,17 +3527,126 @@ func (s *Service) processBookWithVerifiedEdition(ctx context.Context, book model
 		s.reconcileBookOwnership(ctx, hcBook, book)
 	}
 
-	// Find or create a user book ID for this edition with the determined status
-	userBookID, err := s.findOrCreateUserBookIDWithEdition(ctx, editionID, status, verifiedEdition)
-	if err != nil {
-		s.forgetConfirmedMissingEditionForError(ctx, book.ID, editionID, err)
-		outcomeError = err
-		setOutcome(OutcomeFailed, "failed to get or create user book ID")
-		bookLog.Error("Failed to get or create user book ID", map[string]interface{}{
-			"error":      err.Error(),
-			"edition_id": editionID,
-		})
-		return fmt.Errorf("failed to get or create user book ID: %w", err)
+	// When active_progress_only is enabled, ownership is reconciled above but
+	// reading state changes only under the fresh-session policy. Decide the
+	// narrow mutation before any user book is created or any read/status
+	// mutation is sent.
+	activeDecision := s.decideActiveProgress(ctx, book, activeProgressUserID(userProgress), editionID, 0, status)
+	if s.config.Sync.ActiveProgressOnly && !activeDecision.Allow {
+		return nil
+	}
+
+	var userBookID int64
+	newUserBookStart := false
+	if activeDecision.ExistingUserBookID > 0 {
+		// Use the read-only resolution; do not run the resolver, which can
+		// rewrite user_book.edition_id.
+		userBookID = activeDecision.ExistingUserBookID
+	} else {
+		resolverStatus := status
+		if s.config.Sync.ActiveProgressOnly && activeDecision.StartNewRead {
+			resolverStatus = "READING"
+		}
+		var err error
+		userBookID, err = s.findOrCreateUserBookIDWithEdition(ctx, editionID, resolverStatus, verifiedEdition)
+		if err == nil && s.config.Sync.ActiveProgressOnly && activeDecision.StartNewRead {
+			if state, ok := ctx.Value(processBookUserBookCreationStateKey{}).(*processBookOwnershipState); ok && state != nil &&
+				state.outcome == OutcomeSynced && state.reason == "created Hardcover user book" {
+				newUserBookStart = true
+			}
+		}
+		if err != nil {
+			s.forgetConfirmedMissingEditionForError(ctx, book.ID, editionID, err)
+			outcomeError = err
+			if s.config.Sync.ActiveProgressOnly {
+				setOutcome(OutcomeNeedsReview, "active progress only: user book or edition verification failed")
+			} else {
+				setOutcome(OutcomeFailed, "failed to get or create user book ID")
+			}
+			bookLog.Error("Failed to get or create user book ID", map[string]interface{}{
+				"error":      err.Error(),
+				"edition_id": editionID,
+			})
+			return fmt.Errorf("failed to get or create user book ID: %w", err)
+		}
+	}
+
+	// A dry-run resolver represents a would-be user book with -1. Do not run
+	// the policy against that sentinel or fall through to the legacy writer.
+	if s.config.Sync.ActiveProgressOnly && s.config.Sync.DryRun && userBookID <= 0 {
+		if activeDecision.StartNewRead {
+			bookProcessed = true
+			setOutcome(OutcomeWouldSync, "would create a user book and reading read from recent playback")
+		}
+		return nil
+	}
+
+	// A new user book was just created with READING status. Start its read
+	// immediately instead of doing a second policy lookup that could fail and
+	// leave a reading user book without the intended read.
+	if s.config.Sync.ActiveProgressOnly && newUserBookStart {
+		wrote, err := s.startActiveRead(ctx, book, userBookID, editionID, activeDecision.Session, 2)
+		if err != nil {
+			outcomeError = err
+			setOutcome(OutcomeNeedsReview, "active progress only: failed to create the reading read")
+			return fmt.Errorf("failed to start Hardcover read: %w", err)
+		}
+		if !wrote {
+			setOutcome(OutcomeAlreadyCurrent, "active progress only: start was not applied")
+			return nil
+		}
+		if !s.config.Sync.DryRun && activeDecision.Session.ID != "" {
+			s.state.SetLastStartedSession(book.ID, activeDecision.Session.ID)
+		}
+		bookProcessed = true
+		return nil
+	}
+
+	// Re-decide once the user book is resolved. With a concrete user book ID the
+	// policy can read the remote status and decide whether an existing read may
+	// continue with progress_seconds only. A non-Allow decision stops before any
+	// read or status mutation.
+	activeDecision = s.decideActiveProgress(ctx, book, activeProgressUserID(userProgress), editionID, userBookID, status)
+	if s.config.Sync.ActiveProgressOnly && !activeDecision.Allow {
+		return nil
+	}
+
+	// An existing unfinished read on the verified edition is advanced with
+	// progress_seconds only. This bypasses the legacy handler, which could
+	// rewind progress, set dates, close or replace a read, or change status.
+	if s.config.Sync.ActiveProgressOnly && activeDecision.ContinueOpenRead {
+		wrote, err := s.updateActiveReadProgressOnly(ctx, book, userBookID, editionID, activeDecision.Session)
+		if err != nil {
+			outcomeError = err
+			setOutcome(OutcomeFailed, "failed to update Hardcover read progress")
+			return fmt.Errorf("failed to update Hardcover read progress: %w", err)
+		}
+		if !wrote {
+			setOutcome(OutcomeAlreadyCurrent, "active progress only: session position is not a material increase over read progress")
+			return nil
+		}
+		bookProcessed = true
+		return nil
+	}
+
+	// A verified new start creates the user book/read from the session itself,
+	// never through the legacy status switch.
+	if s.config.Sync.ActiveProgressOnly && activeDecision.StartNewRead {
+		wrote, err := s.startActiveRead(ctx, book, userBookID, editionID, activeDecision.Session, activeDecision.UserBookStatusID)
+		if err != nil {
+			outcomeError = err
+			setOutcome(OutcomeFailed, "failed to start Hardcover read")
+			return fmt.Errorf("failed to start Hardcover read: %w", err)
+		}
+		if !wrote {
+			setOutcome(OutcomeAlreadyCurrent, "active progress only: start was not applied")
+			return nil
+		}
+		if !s.config.Sync.DryRun && activeDecision.Session.ID != "" {
+			s.state.SetLastStartedSession(book.ID, activeDecision.Session.ID)
+		}
+		bookProcessed = true
+		return nil
 	}
 
 	// Log the book we're processing
@@ -3811,7 +3970,7 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 
 		updateObj := map[string]interface{}{
 			"finished_at": finishedDate,
-			"progress":    100.0,
+			"progress":    1.0,
 		}
 
 		if latestUnfinishedRead.ProgressSeconds != nil {
@@ -4298,15 +4457,7 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 		}
 		return read != nil && read.EditionID != nil && *read.EditionID == *targetEditionID
 	}
-	normalizeProgress := func(progress float64) float64 {
-		if progress > 1.0 {
-			return progress / 100.0
-		}
-		if progress < 0 {
-			return 0
-		}
-		return progress
-	}
+	normalizeProgress := normalizeProgressFraction
 
 	priorState, priorStateExists := s.state.GetBookState(stateKey)
 	if !priorStateExists {
@@ -4371,18 +4522,13 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				} else {
 					// Any additional unfinished reads are duplicates
 					// Compare progress and use the one with the highest progress as primary
-					var currentProgress, newProgress float64
-
-					if readStatusToUpdate.ProgressSeconds != nil {
-						currentProgress = float64(*readStatusToUpdate.ProgressSeconds)
-					} else {
-						currentProgress = readStatusToUpdate.Progress
+					currentProgress, currentProgressOK := readProgressSeconds(readStatusToUpdate, book.Media.Duration)
+					newProgress, newProgressOK := readProgressSeconds(read, book.Media.Duration)
+					if !currentProgressOK {
+						currentProgress = 0
 					}
-
-					if read.ProgressSeconds != nil {
-						newProgress = float64(*read.ProgressSeconds)
-					} else {
-						newProgress = read.Progress
+					if !newProgressOK {
+						newProgress = 0
 					}
 
 					log.Warn("Found duplicate unfinished read entry", map[string]interface{}{
@@ -4543,17 +4689,12 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				if staleReread {
 					needsMutation = true
 				}
-				var currentProgress float64
-				if read.ProgressSeconds != nil {
-					currentProgress = float64(*read.ProgressSeconds)
-				} else {
-					currentProgress = read.Progress
-				}
+				currentProgress, currentProgressOK := readProgressSeconds(read, book.Media.Duration)
 				threshold := 60.0
-				if currentProgress < 60 || book.Progress.CurrentTime < 60 {
+				if !currentProgressOK || currentProgress < 60 || book.Progress.CurrentTime < 60 {
 					threshold = 10
 				}
-				if !staleReread && (read.ProgressSeconds == nil || currentProgress <= 0 || math.Abs(book.Progress.CurrentTime-currentProgress) >= threshold) {
+				if !staleReread && (read.ProgressSeconds == nil || !currentProgressOK || currentProgress <= 0 || math.Abs(book.Progress.CurrentTime-currentProgress) >= threshold) {
 					needsMutation = true
 				}
 			}
@@ -4664,9 +4805,9 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				logCtx["progress_source"] = "progress_seconds"
 			} else {
 				missingProgressSeconds = true
-				if readStatusToUpdate.Progress > 0 && book.Media.Duration > 0 {
-					hcProgressSeconds = (readStatusToUpdate.Progress / 100.0) * book.Media.Duration
-					logCtx["progress_source"] = "progress_pct_converted"
+				if seconds, ok := readProgressSeconds(readStatusToUpdate, book.Media.Duration); ok && seconds > 0 {
+					hcProgressSeconds = seconds
+					logCtx["progress_source"] = "progress_fraction_converted"
 				} else {
 					hcProgressSeconds = 0
 					logCtx["progress_source"] = "missing_progress_seconds"
@@ -4913,13 +5054,9 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 	if readStatusToUpdate != nil {
 		logCtx["existing_read_status_id"] = readStatusToUpdate.ID
 
-		// Use ProgressSeconds if available, otherwise fall back to Progress field
-		var hcProgressSeconds float64
-		if readStatusToUpdate.ProgressSeconds != nil {
-			hcProgressSeconds = float64(*readStatusToUpdate.ProgressSeconds)
-		} else {
-			hcProgressSeconds = readStatusToUpdate.Progress
-		}
+		// Use progress_seconds when available; otherwise convert the canonical
+		// 0.0-1.0 fraction with the verified duration.
+		hcProgressSeconds, _ := readProgressSeconds(readStatusToUpdate, book.Media.Duration)
 		logCtx["existing_progress"] = hcProgressSeconds
 
 		if readStatusToUpdate.FinishedAt != nil {

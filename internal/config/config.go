@@ -65,6 +65,9 @@ type Config struct {
 		ProcessUnreadBooks bool `yaml:"process_unread_books" env:"PROCESS_UNREAD_BOOKS"`
 		// Mark synced books as owned in Hardcover
 		SyncOwned bool `yaml:"sync_owned" env:"SYNC_OWNED"`
+		// ActiveProgressOnly restricts progress mutations to recent listening
+		// sessions. Ownership reconciliation is independent of this flag.
+		ActiveProgressOnly bool `yaml:"active_progress_only" env:"SYNC_ACTIVE_PROGRESS_ONLY"`
 		// OwnershipRecheckDays controls how long cached ownership results remain valid (0 disables the cache).
 		OwnershipRecheckDays int `yaml:"ownership_recheck_days" env:"SYNC_OWNERSHIP_RECHECK_DAYS"`
 		// Dry run mode - log actions without making changes
@@ -359,10 +362,10 @@ func Load(configPath string) (*Config, error) {
 	fmt.Printf("Audiobookshelf:\n  url: %s\n  network_trust: %s\n  has_token: %v\n  audnexus_region: %s\n",
 		cfg.Audiobookshelf.URL, cfg.Audiobookshelf.NetworkTrust, cfg.Audiobookshelf.Token != "", cfg.Audiobookshelf.AudnexusRegion)
 	fmt.Printf("Hardcover:\n  has_token: %v\n  base_url: %s\n", cfg.Hardcover.Token != "", cfg.Hardcover.BaseURL)
-	fmt.Printf("Sync:\n  incremental: %v\n  state_file: %s\n  min_change_threshold: %d\n  sync_interval: %s\n  minimum_progress: %f\n  sync_want_to_read: %v\n  process_unread_books: %v\n  sync_owned: %v\n  ownership_recheck_days: %d\n  dry_run: %v\n  test_book_filter: %s\n  test_book_limit: %d\n  include_ebooks: %v\n",
+	fmt.Printf("Sync:\n  incremental: %v\n  state_file: %s\n  min_change_threshold: %d\n  sync_interval: %s\n  minimum_progress: %f\n  sync_want_to_read: %v\n  process_unread_books: %v\n  sync_owned: %v\n  active_progress_only: %v\n  ownership_recheck_days: %d\n  dry_run: %v\n  test_book_filter: %s\n  test_book_limit: %d\n  include_ebooks: %v\n",
 		cfg.Sync.Incremental, cfg.Sync.StateFile, cfg.Sync.MinChangeThreshold,
 		cfg.Sync.SyncInterval, cfg.Sync.MinimumProgress, cfg.Sync.SyncWantToRead,
-		cfg.Sync.ProcessUnreadBooks, cfg.Sync.SyncOwned, cfg.Sync.OwnershipRecheckDays, cfg.Sync.DryRun,
+		cfg.Sync.ProcessUnreadBooks, cfg.Sync.SyncOwned, cfg.Sync.ActiveProgressOnly, cfg.Sync.OwnershipRecheckDays, cfg.Sync.DryRun,
 		cfg.Sync.TestBookFilter, cfg.Sync.TestBookLimit, cfg.Sync.IncludeEbooks)
 	fmt.Printf("Rate Limiting:\n  rate: %s\n  max_concurrent: %d\n",
 		cfg.RateLimit.Rate, cfg.RateLimit.MaxConcurrent)
@@ -751,6 +754,11 @@ func loadFromEnv(cfg *Config) {
 	if syncOwned := os.Getenv("SYNC_OWNED"); syncOwned != "" {
 		if b, err := strconv.ParseBool(syncOwned); err == nil {
 			cfg.Sync.SyncOwned = b
+		}
+	}
+	if activeProgressOnly := os.Getenv("SYNC_ACTIVE_PROGRESS_ONLY"); activeProgressOnly != "" {
+		if b, err := strconv.ParseBool(activeProgressOnly); err == nil {
+			cfg.Sync.ActiveProgressOnly = b
 		}
 	}
 	if dryRun := os.Getenv("DRY_RUN"); dryRun != "" {

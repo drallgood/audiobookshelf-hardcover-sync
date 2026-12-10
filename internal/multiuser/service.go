@@ -1830,6 +1830,7 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	config.Sync.SyncWantToRead = syncConfig.SyncWantToRead
 	config.Sync.ProcessUnreadBooks = syncConfig.ProcessUnreadBooks
 	config.Sync.SyncOwned = syncConfig.SyncOwned
+	config.Sync.ActiveProgressOnly = syncConfig.ActiveProgressOnly
 	config.Sync.IncludeEbooks = syncConfig.IncludeEbooks
 	config.Sync.DryRun = syncConfig.DryRun
 	config.Sync.TestBookFilter = syncConfig.TestBookFilter

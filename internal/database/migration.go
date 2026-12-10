@@ -112,6 +112,7 @@ func (m *MigrationManager) MigrateFromSingleUserConfig(configPath string) error 
 		SyncWantToRead:        cfg.Sync.SyncWantToRead,
 		ProcessUnreadBooks:    cfg.Sync.ProcessUnreadBooks,
 		SyncOwned:             cfg.Sync.SyncOwned,
+		ActiveProgressOnly:    cfg.Sync.ActiveProgressOnly,
 		IncludeEbooks:         cfg.Sync.IncludeEbooks,
 		DryRun:                cfg.Sync.DryRun,
 		TestBookFilter:        cfg.Sync.TestBookFilter,
