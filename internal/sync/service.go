@@ -3970,7 +3970,7 @@ func (s *Service) HandleFinishedBook(ctx context.Context, book models.Audiobooks
 
 		updateObj := map[string]interface{}{
 			"finished_at": finishedDate,
-			"progress":    100.0,
+			"progress":    1.0,
 		}
 
 		if latestUnfinishedRead.ProgressSeconds != nil {
@@ -4522,18 +4522,13 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				} else {
 					// Any additional unfinished reads are duplicates
 					// Compare progress and use the one with the highest progress as primary
-					var currentProgress, newProgress float64
-
-					if readStatusToUpdate.ProgressSeconds != nil {
-						currentProgress = float64(*readStatusToUpdate.ProgressSeconds)
-					} else {
-						currentProgress = readStatusToUpdate.Progress
+					currentProgress, currentProgressOK := readProgressSeconds(readStatusToUpdate, book.Media.Duration)
+					newProgress, newProgressOK := readProgressSeconds(read, book.Media.Duration)
+					if !currentProgressOK {
+						currentProgress = 0
 					}
-
-					if read.ProgressSeconds != nil {
-						newProgress = float64(*read.ProgressSeconds)
-					} else {
-						newProgress = read.Progress
+					if !newProgressOK {
+						newProgress = 0
 					}
 
 					log.Warn("Found duplicate unfinished read entry", map[string]interface{}{
@@ -4694,17 +4689,12 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				if staleReread {
 					needsMutation = true
 				}
-				var currentProgress float64
-				if read.ProgressSeconds != nil {
-					currentProgress = float64(*read.ProgressSeconds)
-				} else {
-					currentProgress = read.Progress
-				}
+				currentProgress, currentProgressOK := readProgressSeconds(read, book.Media.Duration)
 				threshold := 60.0
-				if currentProgress < 60 || book.Progress.CurrentTime < 60 {
+				if !currentProgressOK || currentProgress < 60 || book.Progress.CurrentTime < 60 {
 					threshold = 10
 				}
-				if !staleReread && (read.ProgressSeconds == nil || currentProgress <= 0 || math.Abs(book.Progress.CurrentTime-currentProgress) >= threshold) {
+				if !staleReread && (read.ProgressSeconds == nil || !currentProgressOK || currentProgress <= 0 || math.Abs(book.Progress.CurrentTime-currentProgress) >= threshold) {
 					needsMutation = true
 				}
 			}
@@ -4815,9 +4805,9 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 				logCtx["progress_source"] = "progress_seconds"
 			} else {
 				missingProgressSeconds = true
-				if readStatusToUpdate.Progress > 0 && book.Media.Duration > 0 {
-					hcProgressSeconds = (readStatusToUpdate.Progress / 100.0) * book.Media.Duration
-					logCtx["progress_source"] = "progress_pct_converted"
+				if seconds, ok := readProgressSeconds(readStatusToUpdate, book.Media.Duration); ok && seconds > 0 {
+					hcProgressSeconds = seconds
+					logCtx["progress_source"] = "progress_fraction_converted"
 				} else {
 					hcProgressSeconds = 0
 					logCtx["progress_source"] = "missing_progress_seconds"
@@ -5064,13 +5054,9 @@ func (s *Service) handleInProgressBook(ctx context.Context, userBookID int64, bo
 	if readStatusToUpdate != nil {
 		logCtx["existing_read_status_id"] = readStatusToUpdate.ID
 
-		// Use ProgressSeconds if available, otherwise fall back to Progress field
-		var hcProgressSeconds float64
-		if readStatusToUpdate.ProgressSeconds != nil {
-			hcProgressSeconds = float64(*readStatusToUpdate.ProgressSeconds)
-		} else {
-			hcProgressSeconds = readStatusToUpdate.Progress
-		}
+		// Use progress_seconds when available; otherwise convert the canonical
+		// 0.0-1.0 fraction with the verified duration.
+		hcProgressSeconds, _ := readProgressSeconds(readStatusToUpdate, book.Media.Duration)
 		logCtx["existing_progress"] = hcProgressSeconds
 
 		if readStatusToUpdate.FinishedAt != nil {

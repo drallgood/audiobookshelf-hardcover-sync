@@ -244,6 +244,38 @@ func TestActiveProgressOnlyUnreadMarksWantToRead(t *testing.T) {
 	client.AssertNotCalled(t, "UpdateUserBookRead", mock.Anything, mock.Anything)
 }
 
+// TestActiveProgressOnlyUnreadDoesNotMarkWantToReadWhenUnreadDisabled confirms
+// Want to Read sync alone does not bypass the unread-processing setting.
+func TestActiveProgressOnlyUnreadDoesNotMarkWantToReadWhenUnreadDisabled(t *testing.T) {
+	svc, client := createTestService()
+	enableActiveProgressOnly(svc)
+	svc.config.Sync.SyncWantToRead = true
+	svc.config.Sync.ProcessUnreadBooks = false
+	svc.audiobookshelf = &MockAudiobookshelfClient{}
+	svc.audiobookshelf.(*MockAudiobookshelfClient).On("GetListeningSessions", mock.Anything, mock.Anything).
+		Return([]models.AudiobookshelfListeningSession{}, nil).Maybe()
+
+	book := activeProgressBook("unread-want-to-read-disabled")
+	book.Progress.CurrentTime = 0
+	book.Progress.IsFinished = false
+
+	svc.hardcover = &associationLookupClient{
+		MockHardcoverClient: client,
+		result: &hardcover.ASINLookupResult{
+			Book:      &models.HardcoverBook{ID: "901", EditionID: "902"},
+			MatchKind: hardcover.ASINMatchEditionASIN,
+		},
+	}
+	client.On("CheckBookOwnership", mock.Anything, 901).Return(true, nil).Maybe()
+
+	up := &models.AudiobookshelfUserProgress{ID: activeProgressTestUser}
+	require.NoError(t, svc.processBook(context.Background(), book, up))
+
+	client.AssertNotCalled(t, "UpdateUserBookStatus", mock.Anything, mock.Anything)
+	client.AssertNotCalled(t, "InsertUserBookRead", mock.Anything, mock.Anything)
+	client.AssertNotCalled(t, "UpdateUserBookRead", mock.Anything, mock.Anything)
+}
+
 // TestActiveProgressOnlyExistingOpenReadAdvances confirms an existing unfinished
 // read on the verified edition advances its progress_seconds only, with no date,
 // status, or edition change.

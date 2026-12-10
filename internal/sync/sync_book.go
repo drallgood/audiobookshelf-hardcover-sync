@@ -583,10 +583,11 @@ func (s *Service) decideActiveProgress(
 	}
 
 	// Unread items never create or advance a reading read from imported
-	// progress. They may still use the existing status-only Want to Read path;
-	// that path creates no read and respects the existing unread settings.
+	// progress. They may still use the existing status-only Want to Read path
+	// when unread processing and Want to Read sync are both enabled; that path
+	// creates no read.
 	if book.Progress.CurrentTime <= 0 && !evidence.HasProgress {
-		if targetStatus == "WANT_TO_READ" {
+		if targetStatus == "WANT_TO_READ" && s.config.Sync.ProcessUnreadBooks {
 			return activeProgressDecision{Allow: true}
 		}
 		return activeProgressDecision{}
