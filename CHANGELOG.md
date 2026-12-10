@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Build the container with Go 1.27 to address CVE-2026-97050 in the Go standard library.
 - **The web UI is now always reachable**: since the server always runs and authentication is disabled by default, deployments that previously ran headless now expose the profile API/UI on `server.port`. A startup warning is logged while authentication is disabled; enable `authentication.enabled` or restrict network access before exposing the port. See the migration guide.
 
 ### Changed
