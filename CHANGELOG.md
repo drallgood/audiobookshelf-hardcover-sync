@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster ASIN lookups**: The ASIN and Audible-mapping lookups now query the `editions` and `book_mappings` tables directly instead of filtering `books` through nested `editions` relationships, removing the slow nested `_or` queries Hardcover flagged in its GraphQL performance analysis. Matching behavior and results are unchanged.
+
 - **The web UI is always enabled**: headless/single-user mode is removed. The `server.enable_web_ui` config key and `ENABLE_WEB_UI` environment variable are gone (ignored if present), and startup now requires only `AUDIOBOOKSHELF_URL` — Audiobookshelf and Hardcover tokens are configured per profile in the web UI, or carried in from `config.yaml` by the automatic migration. `--server-only` still runs the web UI without the periodic sync scheduler.
 
 ### Deprecated

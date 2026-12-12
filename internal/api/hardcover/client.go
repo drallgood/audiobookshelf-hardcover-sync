@@ -1549,90 +1549,21 @@ func (c *Client) SearchBookByASIN(ctx context.Context, asin string) (*models.Har
 	log := c.logger.With(map[string]interface{}{"asin": asin, "method": "SearchBookByASIN"})
 
 	formatID := readingFormatIDFromCtx(ctx)
-	// Audiobooks require a region-qualified Audible mapping. Ebooks retain
-	// their bare ASIN matches through both editions.asin and legacy mappings.
-	editionASINClauses := make([]string, 0, 3)
-	asinVariableDeclaration := ""
-	variables := map[string]interface{}{
-		"asin_us":   asin + ":" + getAudnexRegionFromCtx(ctx),
-		"format_id": formatID,
-	}
-	if formatID != models.ReadingFormatID("audiobook") {
-		asinVariableDeclaration = "$asin: String!, "
-		variables["asin"] = asin
-		editionASINClauses = append(editionASINClauses,
-			"{asin: {_eq: $asin}, reading_format: {id: {_eq: $format_id}}}",
-			"{book_mappings: {external_id: {_eq: $asin}, platform: {name: {_eq: \"Audible\"}}}, reading_format: {id: {_eq: $format_id}}}",
-		)
-	}
-	editionASINClauses = append(editionASINClauses,
-		"{book_mappings: {external_id: {_eq: $asin_us}, platform: {name: {_eq: \"Audible\"}}}, reading_format: {id: {_eq: $format_id}}}",
-	)
-	bookASINClauses := make([]string, 0, len(editionASINClauses))
-	for _, editionClause := range editionASINClauses {
-		bookASINClauses = append(bookASINClauses, "{editions: "+editionClause+"}")
-	}
-	query := fmt.Sprintf(`
-query BookByASIN(%s$asin_us: String!, $format_id: Int!) {
-  books(
-    where: {
-      _or: [
-        %s
-      ]
-    },
-    limit: 1
-  ) {
-    id
-    title
-    book_status_id
-    canonical_id
-    editions(
-      where: {
-        _or: [
-          %s
-        ]
-      },
-      limit: 1
-    ) {
-      id
-      asin
-      isbn_13
-      isbn_10
-      reading_format_id
-      audio_seconds
-      book_mappings { external_id platform { name } }
-    }
-  }
-}`, asinVariableDeclaration, strings.Join(bookASINClauses, ",\n        "), strings.Join(editionASINClauses, ",\n          "))
-	var response struct {
-		Books json.RawMessage `json:"books"`
-	}
-	if err := c.GraphQLQuery(ctx, query, variables, &response); err != nil {
+	edition, err := c.searchLegacyASINEdition(ctx, asin, formatID)
+	if err != nil {
 		log.Error("Failed to search book by ASIN", map[string]interface{}{"error": err.Error()})
 		return nil, fmt.Errorf("failed to search book by ASIN: %w", err)
 	}
-	if len(response.Books) == 0 || string(response.Books) == "null" {
-		return nil, fmt.Errorf("invalid ASIN response: books field is missing")
-	}
-	var books []asinLookupBook
-	if err := json.Unmarshal(response.Books, &books); err != nil {
-		return nil, fmt.Errorf("invalid ASIN response: books field: %w", err)
-	}
-	if len(books) == 0 {
+	if edition == nil {
 		return nil, nil
 	}
 
-	bookData := books[0]
-	bookID := asinScalarID(bookData.ID)
-	if len(bookData.Editions) == 0 {
-		return nil, fmt.Errorf("invalid ASIN response: book %s has no editions", bookID)
-	}
-	editionData := bookData.Editions[0]
-	editionID := asinScalarID(editionData.ID)
+	bookID := asinScalarID(edition.Book.ID)
+	editionID := asinScalarID(edition.ID)
 	if bookID == "" {
 		return nil, fmt.Errorf("invalid ASIN response: book is missing an ID")
 	}
-	if bookData.Title == "" {
+	if edition.Book.Title == "" {
 		return nil, fmt.Errorf("invalid ASIN response: book is missing a title")
 	}
 	if editionID == "" {
@@ -1640,21 +1571,116 @@ query BookByASIN(%s$asin_us: String!, $format_id: Int!) {
 	}
 
 	book := &models.HardcoverBook{
-		ID: bookID, Title: bookData.Title, BookStatusID: bookData.BookStatusID,
+		ID: bookID, Title: edition.Book.Title, BookStatusID: edition.Book.BookStatusID,
 		EditionID:     editionID,
-		EditionASIN:   asinOptionalString(editionData.ASIN),
-		EditionISBN13: asinOptionalString(editionData.ISBN13),
-		EditionISBN10: asinOptionalString(editionData.ISBN10),
+		EditionASIN:   asinOptionalString(edition.ASIN),
+		EditionISBN13: asinOptionalString(edition.ISBN13),
+		EditionISBN10: asinOptionalString(edition.ISBN10),
 	}
-	if canonicalID := asinScalarID(bookData.CanonicalID); canonicalID != "" {
+	if canonicalID := asinScalarID(edition.Book.CanonicalID); canonicalID != "" {
 		if id, err := strconv.Atoi(canonicalID); err == nil {
 			book.CanonicalID = &id
 		}
 	}
 	if book.EditionASIN == "" {
-		book.EditionASIN = extractASINFromLookupMappings(editionData.BookMappings)
+		book.EditionASIN = extractASINFromLookupMappings(edition.BookMappings)
 	}
 	return book, nil
+}
+
+// searchLegacyASINEdition runs the legacy ASIN lookup used by mismatch export
+// and edition duplicate checks. It roots at editions or book_mappings rather
+// than books so Hardcover does not have to filter books through a nested
+// editions relationship. Audiobooks use the configured region's Audible
+// mapping; ebooks retain their bare editions.asin and mapping matches.
+func (c *Client) searchLegacyASINEdition(ctx context.Context, asin string, formatID int) (*asinLookupEdition, error) {
+	if formatID == models.ReadingFormatID("audiobook") {
+		query := `
+query BookByASIN($asin_us: String!, $format_id: Int!) {
+  book_mappings(
+    where: {
+      _and: [
+        {external_id: {_eq: $asin_us}},
+        {platform: {name: {_eq: "Audible"}}},
+        {edition: {reading_format_id: {_eq: $format_id}}}
+      ]
+    },
+    limit: 1
+  ) {
+    edition {
+      id
+      asin
+      isbn_13
+      isbn_10
+      reading_format_id
+      book { id title book_status_id canonical_id }
+      book_mappings { external_id platform { name } }
+    }
+  }
+}`
+		var response struct {
+			Mappings []asinLookupMappingRow `json:"book_mappings"`
+		}
+		variables := map[string]interface{}{
+			"asin_us":   asin + ":" + getAudnexRegionFromCtx(ctx),
+			"format_id": formatID,
+		}
+		if err := c.GraphQLQuery(ctx, query, variables, &response); err != nil {
+			return nil, err
+		}
+		if response.Mappings == nil {
+			return nil, fmt.Errorf("invalid ASIN response: book_mappings field is missing")
+		}
+		for _, row := range response.Mappings {
+			if row.Edition != nil {
+				return row.Edition, nil
+			}
+		}
+		return nil, nil
+	}
+
+	query := `
+query BookByASIN($asin: String!, $asin_us: String!, $format_id: Int!) {
+  editions(
+    where: {
+      _and: [
+        {reading_format_id: {_eq: $format_id}},
+        {_or: [
+          {asin: {_eq: $asin}},
+          {book_mappings: {external_id: {_eq: $asin}, platform: {name: {_eq: "Audible"}}}},
+          {book_mappings: {external_id: {_eq: $asin_us}, platform: {name: {_eq: "Audible"}}}}
+        ]}
+      ]
+    },
+    limit: 1
+  ) {
+    id
+    asin
+    isbn_13
+    isbn_10
+    reading_format_id
+    book { id title book_status_id canonical_id }
+    book_mappings { external_id platform { name } }
+  }
+}`
+	var response struct {
+		Editions []asinLookupEdition `json:"editions"`
+	}
+	variables := map[string]interface{}{
+		"asin":      asin,
+		"asin_us":   asin + ":" + getAudnexRegionFromCtx(ctx),
+		"format_id": formatID,
+	}
+	if err := c.GraphQLQuery(ctx, query, variables, &response); err != nil {
+		return nil, err
+	}
+	if response.Editions == nil {
+		return nil, fmt.Errorf("invalid ASIN response: editions field is missing")
+	}
+	if len(response.Editions) == 0 {
+		return nil, nil
+	}
+	return &response.Editions[0], nil
 }
 
 func extractASINFromLookupMappings(mappings []asinLookupMapping) string {
