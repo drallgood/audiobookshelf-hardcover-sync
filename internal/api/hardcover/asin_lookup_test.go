@@ -28,9 +28,9 @@ func TestSearchBookByASINResultUsesRegionalMappingsAndPrioritizesThem(t *testing
 		requestCount++
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[
-			{"id":100,"title":"ASIN fallback","book_status_id":1,"editions":[{"id":1000,"asin":"B0EXAMPLE01","reading_format_id":2,"book_mappings":[]}]},
-			{"id":200,"title":"Mapped book","book_status_id":1,"editions":[{"id":2000,"asin":null,"reading_format_id":2,"book_mappings":[{"external_id":"B0EXAMPLE01:uk","platform":{"name":"Audible"}},{"external_id":"B0EXAMPLE01:ca","platform":{"name":"Audible"}}]}]}
+		_, _ = w.Write([]byte(`{"data":{"book_mappings":[
+			{"external_id":"B0EXAMPLE01:uk","platform":{"name":"Audible"},"edition":{"id":2000,"asin":null,"reading_format_id":2,"book":{"id":200,"title":"Mapped book","book_status_id":1},"book_mappings":[{"external_id":"B0EXAMPLE01:uk","platform":{"name":"Audible"}},{"external_id":"B0EXAMPLE01:ca","platform":{"name":"Audible"}}]}},
+			{"external_id":"B0EXAMPLE01:ca","platform":{"name":"Audible"},"edition":{"id":2000,"asin":null,"reading_format_id":2,"book":{"id":200,"title":"Mapped book","book_status_id":1},"book_mappings":[{"external_id":"B0EXAMPLE01:uk","platform":{"name":"Audible"}},{"external_id":"B0EXAMPLE01:ca","platform":{"name":"Audible"}}]}}
 		]}}`))
 	}))
 	defer server.Close()
@@ -44,21 +44,24 @@ func TestSearchBookByASINResultUsesRegionalMappingsAndPrioritizesThem(t *testing
 	require.Equal(t, asin+":ca", result.RegionalExternalID)
 	require.Equal(t, 1, requestCount, "the exact lookup should use one GraphQL read")
 
-	for _, region := range audnexregion.Regions() {
-		variable := "asin_" + region
-		require.Equal(t, asin+":"+region, request.Variables[variable])
-		require.Contains(t, request.Query, "external_id: {_eq: $"+variable+"}")
+	asins, ok := request.Variables["asins"].([]interface{})
+	require.True(t, ok, "the mapping lookup should send a single asins array")
+	require.Len(t, asins, len(audnexregion.Regions()))
+	for i, region := range audnexregion.Regions() {
+		require.Equal(t, asin+":"+region, asins[i])
 	}
-	require.NotContains(t, request.Query, "external_id: {_eq: $asin}", "bare Audible mappings must not be queried")
+	require.Contains(t, request.Query, "external_id: {_in: $asins}")
+	require.Contains(t, request.Query, "edition: {reading_format_id: {_eq: $format_id}}")
+	require.NotContains(t, request.Query, `name: {_eq: "Audible"}`, "platform must be matched in code, not the query")
 	require.Equal(t, float64(2), request.Variables["format_id"])
 }
 
 func TestSearchBookByASINResultReportsConflictingRegionalMappings(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[
-			{"id":1,"title":"First","editions":[{"id":11,"asin":null,"reading_format_id":2,"book_mappings":[{"external_id":"B0EXAMPLE02:us","platform":{"name":"Audible"}}]}]},
-			{"id":2,"title":"Second","editions":[{"id":22,"asin":null,"reading_format_id":2,"book_mappings":[{"external_id":"B0EXAMPLE02:ca","platform":{"name":"Audible"}}]}]}
+		_, _ = w.Write([]byte(`{"data":{"book_mappings":[
+			{"external_id":"B0EXAMPLE02:us","platform":{"name":"Audible"},"edition":{"id":11,"asin":null,"reading_format_id":2,"book":{"id":1,"title":"First"},"book_mappings":[{"external_id":"B0EXAMPLE02:us","platform":{"name":"Audible"}}]}},
+			{"external_id":"B0EXAMPLE02:ca","platform":{"name":"Audible"},"edition":{"id":22,"asin":null,"reading_format_id":2,"book":{"id":2,"title":"Second"},"book_mappings":[{"external_id":"B0EXAMPLE02:ca","platform":{"name":"Audible"}}]}}
 		]}}`))
 	}))
 	defer server.Close()
@@ -74,9 +77,9 @@ func TestSearchBookByASINResultAcceptsAudiblePlatformCase(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[
-			{"id":1,"title":"Other platform","editions":[{"id":11,"asin":null,"reading_format_id":2,"book_mappings":[{"external_id":"B0EXAMPLE06:us","platform":{"name":"Amazon"}}]}]},
-			{"id":2,"title":"Audible platform","editions":[{"id":22,"asin":null,"reading_format_id":2,"book_mappings":[{"external_id":"B0EXAMPLE06:us","platform":{"name":"audible"}}]}]}
+		_, _ = w.Write([]byte(`{"data":{"book_mappings":[
+			{"external_id":"B0EXAMPLE06:us","platform":{"name":"Amazon"},"edition":{"id":11,"asin":null,"reading_format_id":2,"book":{"id":1,"title":"Other platform"},"book_mappings":[{"external_id":"B0EXAMPLE06:us","platform":{"name":"Amazon"}}]}},
+			{"external_id":"B0EXAMPLE06:us","platform":{"name":"audible"},"edition":{"id":22,"asin":null,"reading_format_id":2,"book":{"id":2,"title":"Audible platform"},"book_mappings":[{"external_id":"B0EXAMPLE06:us","platform":{"name":"audible"}}]}}
 		]}}`))
 	}))
 	defer server.Close()
@@ -95,7 +98,7 @@ func TestSearchBookByASINResultDoesNotMatchAudiobookByEditionASIN(t *testing.T) 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[{"id":5,"title":"ASIN-only audiobook","editions":[{"id":55,"asin":"B0EXAMPLE05","reading_format_id":2,"book_mappings":[]}]}]}}`))
+		_, _ = w.Write([]byte(`{"data":{"book_mappings":[]}}`))
 	}))
 	defer server.Close()
 
@@ -110,7 +113,7 @@ func TestSearchBookByASINResultKeepsEbookASINMatchingAndIgnoresMappings(t *testi
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[{"id":3,"title":"Kindle edition","editions":[{"id":33,"asin":"B0EXAMPLE03","reading_format_id":4,"book_mappings":[{"external_id":"B0EXAMPLE03:uk","platform":{"name":"Audible"}}]}]}]}}`))
+		_, _ = w.Write([]byte(`{"data":{"editions":[{"id":33,"asin":"B0EXAMPLE03","reading_format_id":4,"book":{"id":3,"title":"Kindle edition"},"book_mappings":[{"external_id":"B0EXAMPLE03:uk","platform":{"name":"Audible"}}]}]}}`))
 	}))
 	defer server.Close()
 
@@ -129,7 +132,7 @@ func TestSearchBookByASINResultKeepsEbookASINMatchingAndIgnoresMappings(t *testi
 func TestSearchBookByASINResultRejectsUnexpectedReadingFormat(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[{"id":4,"title":"Wrong format","editions":[{"id":44,"asin":"B0EXAMPLE04","reading_format_id":4,"book_mappings":[{"external_id":"B0EXAMPLE04:uk","platform":{"name":"Audible"}}]}]}]}}`))
+		_, _ = w.Write([]byte(`{"data":{"book_mappings":[{"external_id":"B0EXAMPLE04:uk","platform":{"name":"Audible"},"edition":{"id":44,"asin":"B0EXAMPLE04","reading_format_id":4,"book":{"id":4,"title":"Wrong format"},"book_mappings":[{"external_id":"B0EXAMPLE04:uk","platform":{"name":"Audible"}}]}}]}}`))
 	}))
 	defer server.Close()
 
@@ -144,7 +147,7 @@ func TestSearchBookByEditionASINResultFindsAudiobookEditionByExactASIN(t *testin
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[{"id":51,"title":"Exact edition match","book_status_id":1,"canonical_id":9,"editions":[{"id":510,"asin":"B0EDITION01","isbn_13":"9780000000001","isbn_10":"0000000001","reading_format_id":2}]}]}}`))
+		_, _ = w.Write([]byte(`{"data":{"editions":[{"id":510,"asin":"B0EDITION01","isbn_13":"9780000000001","isbn_10":"0000000001","reading_format_id":2,"book":{"id":51,"title":"Exact edition match","book_status_id":1,"canonical_id":9}}]}}`))
 	}))
 	defer server.Close()
 
@@ -167,7 +170,7 @@ func TestSearchBookByEditionASINResultFiltersUnexpectedReadingFormat(t *testing.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[{"id":52,"title":"Ebook with same ASIN","editions":[{"id":520,"asin":"B0EDITION02","reading_format_id":4}]}]}}`))
+		_, _ = w.Write([]byte(`{"data":{"editions":[{"id":520,"asin":"B0EDITION02","reading_format_id":4,"book":{"id":52,"title":"Ebook with same ASIN"}}]}}`))
 	}))
 	defer server.Close()
 
@@ -180,9 +183,9 @@ func TestSearchBookByEditionASINResultFiltersUnexpectedReadingFormat(t *testing.
 func TestSearchBookByEditionASINResultReportsConflictingEditions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[
-			{"id":1,"title":"First","editions":[{"id":11,"asin":"B0EDITION03","reading_format_id":2}]},
-			{"id":2,"title":"Second","editions":[{"id":22,"asin":"B0EDITION03","reading_format_id":2}]}
+		_, _ = w.Write([]byte(`{"data":{"editions":[
+			{"id":11,"asin":"B0EDITION03","reading_format_id":2,"book":{"id":1,"title":"First"}},
+			{"id":22,"asin":"B0EDITION03","reading_format_id":2,"book":{"id":2,"title":"Second"}}
 		]}}`))
 	}))
 	defer server.Close()
@@ -195,7 +198,7 @@ func TestSearchBookByEditionASINResultReportsConflictingEditions(t *testing.T) {
 func TestSearchBookByEditionASINResultReturnsNilOnMiss(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[]}}`))
+		_, _ = w.Write([]byte(`{"data":{"editions":[]}}`))
 	}))
 	defer server.Close()
 

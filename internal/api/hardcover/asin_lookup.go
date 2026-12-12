@@ -13,14 +13,17 @@ import (
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
 )
 
+// asinLookupBook is the book context that travels with a matched edition.
 type asinLookupBook struct {
-	ID           interface{}         `json:"id"`
-	Title        string              `json:"title"`
-	BookStatusID int                 `json:"book_status_id"`
-	CanonicalID  interface{}         `json:"canonical_id"`
-	Editions     []asinLookupEdition `json:"editions"`
+	ID           interface{} `json:"id"`
+	Title        string      `json:"title"`
+	BookStatusID int         `json:"book_status_id"`
+	CanonicalID  interface{} `json:"canonical_id"`
 }
 
+// asinLookupEdition is one edition row returned by the editions root query. For
+// an audiobook mapping lookup it also carries the edition's Audible mappings so
+// candidates can still be validated and de-duplicated in Go.
 type asinLookupEdition struct {
 	ID              interface{}         `json:"id"`
 	ASIN            *string             `json:"asin"`
@@ -28,13 +31,25 @@ type asinLookupEdition struct {
 	ISBN10          *string             `json:"isbn_10"`
 	ReadingFormatID *int                `json:"reading_format_id"`
 	BookMappings    []asinLookupMapping `json:"book_mappings"`
+	Book            asinLookupBook      `json:"book"`
+}
+
+// asinLookupMappingRow is one book_mappings row with its edition context. The
+// mappings root query returns these directly instead of filtering books through
+// a nested editions relationship.
+type asinLookupMappingRow struct {
+	ExternalID string             `json:"external_id"`
+	Platform   asinLookupPlatform `json:"platform"`
+	Edition    *asinLookupEdition `json:"edition"`
+}
+
+type asinLookupPlatform struct {
+	Name string `json:"name"`
 }
 
 type asinLookupMapping struct {
-	ExternalID string `json:"external_id"`
-	Platform   struct {
-		Name string `json:"name"`
-	} `json:"platform"`
+	ExternalID string             `json:"external_id"`
+	Platform   asinLookupPlatform `json:"platform"`
 }
 
 type asinLookupCandidate struct {
@@ -78,9 +93,12 @@ func (c *Client) searchBookByASINResult(ctx context.Context, asin string, editio
 	}
 
 	formatID := readingFormatIDFromCtx(ctx)
+	mappingLookup := formatID == models.ReadingFormatID("audiobook") && !editionASINOnly
 	query, variables := asinLookupQuery(asin, formatID, editionASINOnly)
+
 	var response struct {
-		Books json.RawMessage `json:"books"`
+		Editions []asinLookupEdition    `json:"editions"`
+		Mappings []asinLookupMappingRow `json:"book_mappings"`
 	}
 	if err := c.GraphQLQuery(ctx, query, variables, &response); err != nil {
 		if editionASINOnly {
@@ -88,155 +106,151 @@ func (c *Client) searchBookByASINResult(ctx context.Context, asin string, editio
 		}
 		return nil, fmt.Errorf("failed to search book by ASIN: %w", err)
 	}
-	if len(response.Books) == 0 || string(response.Books) == "null" {
-		return nil, fmt.Errorf("invalid ASIN response: books field is missing")
-	}
-	var books []asinLookupBook
-	if err := json.Unmarshal(response.Books, &books); err != nil {
-		return nil, fmt.Errorf("invalid ASIN response: books field: %w", err)
-	}
 
-	var mappingCandidates, editionASINCandidates []asinLookupCandidate
-	for bookIndex, book := range books {
-		bookID := asinScalarID(book.ID)
-		if bookID == "" || book.Title == "" {
-			return nil, fmt.Errorf("invalid ASIN response: book %d is missing an ID or title", bookIndex)
+	candidates := make([]asinLookupCandidate, 0, 1)
+	if mappingLookup {
+		if response.Mappings == nil {
+			return nil, fmt.Errorf("invalid ASIN response: book_mappings field is missing")
 		}
-		if len(book.Editions) == 0 {
-			return nil, fmt.Errorf("invalid ASIN response: book %s has no editions", bookID)
-		}
-		for _, rawEdition := range book.Editions {
-			editionID := asinScalarID(rawEdition.ID)
-			if editionID == "" {
-				return nil, fmt.Errorf("invalid ASIN response: book %s has an edition without an ID", bookID)
-			}
-			if rawEdition.ReadingFormatID == nil || *rawEdition.ReadingFormatID != formatID {
+		for _, row := range response.Mappings {
+			if row.Edition == nil {
 				continue
 			}
-
-			edition := asinLookupBookEdition{
-				id:     editionID,
-				isbn13: asinOptionalString(rawEdition.ISBN13), isbn10: asinOptionalString(rawEdition.ISBN10),
-				bookMappings: rawEdition.BookMappings,
+			candidate, err := asinLookupCandidateFromEdition(*row.Edition, formatID)
+			if err != nil {
+				return nil, err
 			}
-			if rawEdition.ASIN != nil {
-				edition.asin = *rawEdition.ASIN
+			if candidate == nil {
+				continue
 			}
-			candidate := asinLookupCandidate{
-				bookID: bookID, book: book, edition: edition,
-				identity: bookID + "/" + editionID,
+			if exactAudibleMappingID(asin, candidate.edition.bookMappings) != "" {
+				candidates = append(candidates, *candidate)
 			}
-			if edition.asin == asin {
-				editionASINCandidates = append(editionASINCandidates, candidate)
+		}
+	} else {
+		if response.Editions == nil {
+			return nil, fmt.Errorf("invalid ASIN response: editions field is missing")
+		}
+		for _, edition := range response.Editions {
+			candidate, err := asinLookupCandidateFromEdition(edition, formatID)
+			if err != nil {
+				return nil, err
 			}
-			if formatID == models.ReadingFormatID("audiobook") && exactAudibleMappingID(asin, edition.bookMappings) != "" {
-				mappingCandidates = append(mappingCandidates, candidate)
+			if candidate == nil {
+				continue
+			}
+			if candidate.edition.asin == asin {
+				candidates = append(candidates, *candidate)
 			}
 		}
 	}
 
-	selected := editionASINCandidates
-	matchKind := ASINMatchEditionASIN
-	if !editionASINOnly && formatID == models.ReadingFormatID("audiobook") {
-		selected = mappingCandidates
-		if len(mappingCandidates) > 0 {
-			matchKind = ASINMatchAudibleMapping
-		}
-	}
-	candidate, err := uniqueASINLookupCandidate(asin, selected)
+	candidate, err := uniqueASINLookupCandidate(asin, candidates)
 	if err != nil || candidate == nil {
 		return nil, err
 	}
-	regionalExternalID := ""
-	if matchKind == ASINMatchAudibleMapping {
-		regionalExternalID = exactAudibleMappingID(asin, candidate.edition.bookMappings)
+	result := &ASINLookupResult{
+		Book:      asinLookupHardcoverBook(candidate),
+		MatchKind: ASINMatchEditionASIN,
 	}
-	return &ASINLookupResult{
-		Book:               asinLookupHardcoverBook(candidate),
-		MatchKind:          matchKind,
-		RegionalExternalID: regionalExternalID,
+	if mappingLookup {
+		result.MatchKind = ASINMatchAudibleMapping
+		result.RegionalExternalID = exactAudibleMappingID(asin, candidate.edition.bookMappings)
+	}
+	return result, nil
+}
+
+// asinLookupCandidateFromEdition validates one edition row and converts it into
+// a candidate. A nil candidate with a nil error means the row does not apply to
+// the requested reading format.
+func asinLookupCandidateFromEdition(edition asinLookupEdition, formatID int) (*asinLookupCandidate, error) {
+	if edition.ReadingFormatID == nil || *edition.ReadingFormatID != formatID {
+		return nil, nil
+	}
+	bookID := asinScalarID(edition.Book.ID)
+	if bookID == "" || edition.Book.Title == "" {
+		return nil, fmt.Errorf("invalid ASIN response: edition is missing its book ID or title")
+	}
+	editionID := asinScalarID(edition.ID)
+	if editionID == "" {
+		return nil, fmt.Errorf("invalid ASIN response: book %s has an edition without an ID", bookID)
+	}
+	return &asinLookupCandidate{
+		bookID: bookID,
+		book:   edition.Book,
+		edition: asinLookupBookEdition{
+			id:           editionID,
+			asin:         asinOptionalString(edition.ASIN),
+			isbn13:       asinOptionalString(edition.ISBN13),
+			isbn10:       asinOptionalString(edition.ISBN10),
+			bookMappings: edition.BookMappings,
+		},
+		identity: bookID + "/" + editionID,
 	}, nil
 }
 
 func asinLookupQuery(asin string, formatID int, editionASINOnly bool) (string, map[string]interface{}) {
-	variables := map[string]interface{}{"format_id": formatID}
-	if editionASINOnly || formatID != models.ReadingFormatID("audiobook") {
-		variables["asin"] = asin
-	}
-	editionOR := "{asin: {_eq: $asin}}"
-	if formatID == models.ReadingFormatID("audiobook") && !editionASINOnly {
-		regions := audnexregion.Regions()
-		for _, region := range regions {
-			variable := "asin_" + region
-			variables[variable] = asin + ":" + region
-		}
-		mappingPredicates := strings.Join(asinLookupMappingPredicates(), ", ")
-		editionOR = fmt.Sprintf(`{book_mappings: {_or: [%s]}}`, mappingPredicates)
-	}
-	operationName := "BookByASIN"
 	if editionASINOnly {
-		operationName = "BookByEditionASIN"
+		return asinLookupEditionQuery(asin, formatID, "BookByEditionASIN")
 	}
-	variableDeclarations := asinLookupVariableDeclarations(formatID)
-	if editionASINOnly {
-		variableDeclarations = ", $asin: String!"
+	if formatID == models.ReadingFormatID("audiobook") {
+		return asinLookupMappingQuery(asin, formatID, "BookByASIN")
 	}
-	mappingSelection := asinLookupMappingSelection(formatID)
-	if editionASINOnly {
-		mappingSelection = ""
+	return asinLookupEditionQuery(asin, formatID, "BookByASIN")
+}
+
+// asinLookupEditionQuery matches editions.asin directly, so the root is the
+// editions table instead of books filtered through a nested editions
+// relationship.
+func asinLookupEditionQuery(asin string, formatID int, operationName string) (string, map[string]interface{}) {
+	variables := map[string]interface{}{
+		"asin":      asin,
+		"format_id": formatID,
 	}
 	query := fmt.Sprintf(`
-query %s($format_id: Int!%s) {
-  books(where: {editions: {_and: [{reading_format_id: {_eq: $format_id}}, %s]}}) {
+query %s($format_id: Int!, $asin: String!) {
+  editions(where: {_and: [{reading_format_id: {_eq: $format_id}}, {asin: {_eq: $asin}}]}) {
     id
-    title
-    book_status_id
-    canonical_id
-    editions(where: {_and: [{reading_format_id: {_eq: $format_id}}, %s]}) {
+    asin
+    isbn_13
+    isbn_10
+    reading_format_id
+    book { id title book_status_id canonical_id }
+  }
+}`, operationName)
+	return query, variables
+}
+
+// asinLookupMappingQuery matches exact regional Audible mappings. Rooting at
+// book_mappings with a flat _in on external_id avoids the nested _or lookups
+// that made the old books-rooted query slow.
+func asinLookupMappingQuery(asin string, formatID int, operationName string) (string, map[string]interface{}) {
+	regions := audnexregion.Regions()
+	asins := make([]string, 0, len(regions))
+	for _, region := range regions {
+		asins = append(asins, asin+":"+region)
+	}
+	variables := map[string]interface{}{
+		"asins":     asins,
+		"format_id": formatID,
+	}
+	query := fmt.Sprintf(`
+query %s($format_id: Int!, $asins: [String!]!) {
+  book_mappings(where: {_and: [{external_id: {_in: $asins}}, {edition: {reading_format_id: {_eq: $format_id}}}]}) {
+    external_id
+    platform { name }
+    edition {
       id
       asin
       isbn_13
       isbn_10
       reading_format_id
-      %s
+      book { id title book_status_id canonical_id }
+      book_mappings(where: {external_id: {_in: $asins}}) { external_id platform { name } }
     }
   }
-	}`, operationName, variableDeclarations, editionOR, editionOR, mappingSelection)
+}`, operationName)
 	return query, variables
-}
-
-func asinLookupVariableDeclarations(formatID int) string {
-	if formatID != models.ReadingFormatID("audiobook") {
-		return ", $asin: String!"
-	}
-	regions := audnexregion.Regions()
-	declarations := make([]string, 0, len(regions))
-	for _, region := range regions {
-		declarations = append(declarations, "$asin_"+region+": String!")
-	}
-	return ", " + strings.Join(declarations, ", ")
-}
-
-func asinLookupMappingSelection(formatID int) string {
-	if formatID != models.ReadingFormatID("audiobook") {
-		return ""
-	}
-	return `book_mappings(where: {_or: [` + strings.Join(asinLookupMappingPredicates(), ", ") + `]}) {
-        external_id
-        platform { name }
-      }`
-}
-
-func asinLookupMappingPredicates() []string {
-	regions := audnexregion.Regions()
-	predicates := make([]string, 0, len(regions))
-	for _, region := range regions {
-		predicates = append(predicates, fmt.Sprintf(
-			`{external_id: {_eq: $asin_%s}}`,
-			region,
-		))
-	}
-	return predicates
 }
 
 func uniqueASINLookupCandidate(asin string, candidates []asinLookupCandidate) (*asinLookupCandidate, error) {

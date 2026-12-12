@@ -239,15 +239,13 @@ func TestAudiobookMismatchExportDoesNotAttachEditionASINOnlyBook(t *testing.T) {
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 				w.Header().Set("Content-Type", "application/json")
 				if request.Variables["asin"] == asin && request.Variables["format_id"] == float64(tt.formatID) && editionASINFilter.MatchString(request.Query) {
-					response := map[string]interface{}{"data": map[string]interface{}{"books": []interface{}{
-						map[string]interface{}{"id": 14, "title": "ASIN only", "editions": []interface{}{
-							map[string]interface{}{"id": 36, "asin": asin, "reading_format_id": tt.formatID, "book_mappings": []interface{}{}},
-						}},
+					response := map[string]interface{}{"data": map[string]interface{}{"editions": []interface{}{
+						map[string]interface{}{"id": 36, "asin": asin, "reading_format_id": tt.formatID, "book": map[string]interface{}{"id": 14, "title": "ASIN only"}},
 					}}}
 					require.NoError(t, json.NewEncoder(w).Encode(response))
 					return
 				}
-				_, _ = w.Write([]byte(`{"data":{"books":[]}}`))
+				_, _ = w.Write([]byte(`{"data":{"editions":[],"book_mappings":[]}}`))
 			}))
 			defer server.Close()
 			hc := hardcover.CreateTestClient(server)

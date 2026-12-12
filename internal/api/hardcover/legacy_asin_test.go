@@ -19,7 +19,7 @@ func TestSearchBookByASINPreservesConfiguredRegionLookup(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"books":[{"id":12,"title":"Legacy book","book_status_id":1,"editions":[{"id":34,"asin":null,"reading_format_id":2,"book_mappings":[{"external_id":"B0LEGACY01:uk","platform":{"name":"Audible"}}]}]}]}}`))
+		_, _ = w.Write([]byte(`{"data":{"book_mappings":[{"external_id":"B0LEGACY01:uk","platform":{"name":"Audible"},"edition":{"id":34,"asin":null,"reading_format_id":2,"book":{"id":12,"title":"Legacy book","book_status_id":1},"book_mappings":[{"external_id":"B0LEGACY01:uk","platform":{"name":"Audible"}}]}}]}}`))
 	}))
 	defer server.Close()
 
@@ -56,10 +56,10 @@ func TestSearchBookByASINUsesBareMappingOnlyForEbooks(t *testing.T) {
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 				w.Header().Set("Content-Type", "application/json")
 				if strings.Contains(request.Query, bareMappingClause) {
-					_, _ = fmt.Fprintf(w, `{"data":{"books":[{"id":13,"title":"Bare mapping book","editions":[{"id":35,"asin":null,"reading_format_id":%.0f,"book_mappings":[{"external_id":"B0LEGACY03","platform":{"name":"Audible"}}]}]}]}}`, tt.formatID)
+					_, _ = fmt.Fprintf(w, `{"data":{"editions":[{"id":35,"asin":null,"reading_format_id":%.0f,"book":{"id":13,"title":"Bare mapping book"},"book_mappings":[{"external_id":"B0LEGACY03","platform":{"name":"Audible"}}]}]}}`, tt.formatID)
 					return
 				}
-				_, _ = w.Write([]byte(`{"data":{"books":[]}}`))
+				_, _ = w.Write([]byte(`{"data":{"book_mappings":[]}}`))
 			}))
 			defer server.Close()
 
@@ -80,6 +80,32 @@ func TestSearchBookByASINUsesBareMappingOnlyForEbooks(t *testing.T) {
 	}
 }
 
+func TestSearchBookByASINKeepsConfiguredRegionMappingForEbooks(t *testing.T) {
+	const asin = "B0LEGACY05"
+	var request asinRequest
+	// Return the edition only when the query carries the configured-region
+	// mapping clause, as the real API would. An ebook whose sole identifier is
+	// a regional Audible mapping must still be found.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(request.Query, "external_id: {_eq: $asin_us}") {
+			_, _ = w.Write([]byte(`{"data":{"editions":[{"id":37,"asin":null,"reading_format_id":4,"book":{"id":15,"title":"Regional ebook"},"book_mappings":[{"external_id":"B0LEGACY05:us","platform":{"name":"Audible"}}]}]}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"editions":[]}}`))
+	}))
+	defer server.Close()
+
+	ctx := WithReadingFormat(context.Background(), "ebook")
+	book, err := CreateTestClient(server).SearchBookByASIN(ctx, asin)
+	require.NoError(t, err)
+	require.NotNil(t, book)
+	require.Equal(t, "15", book.ID)
+	require.Equal(t, "37", book.EditionID)
+	require.Equal(t, asin+":us", request.Variables["asin_us"])
+}
+
 func TestGetEditionByASINPreservesLegacyDuplicateLookup(t *testing.T) {
 	const asin = "B0LEGACY02"
 	var requests []asinRequest
@@ -89,7 +115,7 @@ func TestGetEditionByASINPreservesLegacyDuplicateLookup(t *testing.T) {
 		requests = append(requests, request)
 		w.Header().Set("Content-Type", "application/json")
 		if len(requests) == 1 {
-			_, _ = w.Write([]byte(`{"data":{"books":[{"id":22,"title":"Existing book","book_status_id":1,"editions":[{"id":220,"asin":null,"isbn_10":"1234567890","reading_format_id":2,"book_mappings":[{"external_id":"B0LEGACY02:uk","platform":{"name":"Audible"}}]}]}]}}`))
+			_, _ = w.Write([]byte(`{"data":{"book_mappings":[{"external_id":"B0LEGACY02:uk","platform":{"name":"Audible"},"edition":{"id":220,"asin":null,"isbn_10":"1234567890","reading_format_id":2,"book":{"id":22,"title":"Existing book","book_status_id":1},"book_mappings":[{"external_id":"B0LEGACY02:uk","platform":{"name":"Audible"}}]}}]}}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"data":{"editions":[{"id":220,"book_id":22,"title":"Existing edition","isbn_10":"1234567890","asin":"B0LEGACY02","reading_format_id":2}]}}`))
@@ -130,10 +156,10 @@ func TestSearchBookByASINMatchesEditionASINOnlyForEbooks(t *testing.T) {
 				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 				w.Header().Set("Content-Type", "application/json")
 				if request.Variables["format_id"] == float64(tt.formatID) && editionASINFilter.MatchString(request.Query) {
-					_, _ = fmt.Fprintf(w, `{"data":{"books":[{"id":14,"title":"ASIN only","editions":[{"id":36,"asin":"B0LEGACY04","reading_format_id":%d,"book_mappings":[]}]}]}}`, tt.formatID)
+					_, _ = fmt.Fprintf(w, `{"data":{"editions":[{"id":36,"asin":"B0LEGACY04","reading_format_id":%d,"book":{"id":14,"title":"ASIN only"}}]}}`, tt.formatID)
 					return
 				}
-				_, _ = w.Write([]byte(`{"data":{"books":[]}}`))
+				_, _ = w.Write([]byte(`{"data":{"editions":[],"book_mappings":[]}}`))
 			}))
 			defer server.Close()
 
