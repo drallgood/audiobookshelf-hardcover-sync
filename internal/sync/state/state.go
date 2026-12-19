@@ -31,8 +31,25 @@ type State struct {
 	Version              string                             `json:"version"`
 	Books                map[string]Book                    `json:"books,omitempty"`
 	PendingFinishedDates map[string]FinishedDateRestoration `json:"pendingFinishedDates,omitempty"`
-	mu                   sync.RWMutex                       `json:"-"`
-	dirty                bool                               `json:"-"`
+	// Collection mirror state
+	CollectionBindings     map[string]int `json:"collectionBindings,omitempty"`
+	CollectionBoundTargets []BoundTarget  `json:"collectionBoundTargets,omitempty"`
+	CollectionOwnerID      int            `json:"collectionOwnerId,omitempty"`
+	mu                     sync.RWMutex   `json:"-"`
+	dirty                  bool           `json:"-"`
+}
+
+// BoundTarget is the resolved identity of a collection target, scoped to a
+// profile, Hardcover owner, and resolved ABS library/collection.
+// CollectionID == "" means the target is pending (pre-creation claim).
+type BoundTarget struct {
+	LibraryID      string `json:"libraryId"`
+	CollectionID   string `json:"collectionId"`
+	LibraryName    string `json:"libraryName"`
+	CollectionName string `json:"collectionName"`
+	OwnerID        int    `json:"ownerId"`
+	ABSServerURL   string `json:"absServerUrl,omitempty"`
+	ProfileID      string `json:"profileId,omitempty"`
 }
 
 // FinishedDateRestoration preserves completion dates across Hardcover's status
@@ -117,6 +134,13 @@ type Book struct {
 	UserBookID         string       `json:"userBookID,omitempty"`
 	HasProgressSeconds bool         `json:"hasProgressSeconds,omitempty"`
 	Association        *Association `json:"association,omitempty"`
+	// LastStartedSessionID is the ABS listening-session ID whose successful
+	// start was already applied for this item. The active_progress_only policy
+	// uses it to replay-protect: the same session must not create another user
+	// book or read even when incremental sync is off or the Hardcover user book
+	// was removed.
+	LastStartedSessionID string   `json:"lastStartedSessionId,omitempty"`
+	StartedSessionIDs    []string `json:"startedSessionIds,omitempty"`
 }
 
 // Association records a confirmed mapping from one Audiobookshelf item to a
@@ -492,13 +516,19 @@ func (s *State) InvalidateItemCheckpoints(itemID string) {
 
 	changed := false
 	if book, exists := s.Books[itemID]; exists {
-		if book.Association == nil {
+		marker := book.LastStartedSessionID
+		sessions := append([]string(nil), book.StartedSessionIDs...)
+		if book.Association == nil && marker == "" && len(sessions) == 0 {
 			delete(s.Books, itemID)
 			changed = true
 		} else {
-			associationOnly := Book{Association: book.Association}
-			if book != associationOnly {
-				s.Books[itemID] = associationOnly
+			replacement := Book{Association: book.Association, LastStartedSessionID: marker, StartedSessionIDs: sessions}
+			if book.HasProgressSeconds || book.LastProgress != 0 || book.LastUpdated != 0 ||
+				book.Status != "" || book.UserBookID != "" ||
+				book.Association != replacement.Association ||
+				book.LastStartedSessionID != replacement.LastStartedSessionID ||
+				!slices.Equal(book.StartedSessionIDs, replacement.StartedSessionIDs) {
+				s.Books[itemID] = replacement
 				changed = true
 			}
 		}
@@ -527,7 +557,12 @@ func (s *State) RemoveAssociation(itemID string) (Association, bool) {
 		return Association{}, false
 	}
 	previous := *book.Association
+	marker := book.LastStartedSessionID
+	sessions := append([]string(nil), book.StartedSessionIDs...)
 	delete(s.Books, itemID)
+	if marker != "" || len(sessions) > 0 {
+		s.Books[itemID] = Book{LastStartedSessionID: marker, StartedSessionIDs: sessions}
+	}
 	for key := range s.Books {
 		if strings.HasPrefix(key, itemID+":") {
 			delete(s.Books, key)
@@ -699,12 +734,14 @@ func (s *State) UpdateBook(bookID string, progress float64, status string) bool 
 		} else {
 			oldBook := s.Books[bookID]
 			s.Books[bookID] = Book{
-				LastProgress:       normalizedProgress,
-				LastUpdated:        now,
-				Status:             status,
-				UserBookID:         oldBook.UserBookID,
-				HasProgressSeconds: oldBook.HasProgressSeconds || status == "FINISHED",
-				Association:        oldBook.Association,
+				LastProgress:         normalizedProgress,
+				LastUpdated:          now,
+				Status:               status,
+				UserBookID:           oldBook.UserBookID,
+				HasProgressSeconds:   oldBook.HasProgressSeconds || status == "FINISHED",
+				Association:          oldBook.Association,
+				LastStartedSessionID: oldBook.LastStartedSessionID,
+				StartedSessionIDs:    append([]string(nil), oldBook.StartedSessionIDs...),
 			}
 			updated = true
 			if debugLog {
@@ -737,12 +774,14 @@ func (s *State) UpdateBook(bookID string, progress float64, status string) bool 
 			if progressDiff >= 0.001 || statusChanged {
 				oldBook := s.Books[baseID]
 				s.Books[baseID] = Book{
-					LastProgress:       normalizedProgress,
-					LastUpdated:        now,
-					Status:             status,
-					UserBookID:         oldBook.UserBookID,
-					HasProgressSeconds: oldBook.HasProgressSeconds || status == "FINISHED",
-					Association:        oldBook.Association,
+					LastProgress:         normalizedProgress,
+					LastUpdated:          now,
+					Status:               status,
+					UserBookID:           oldBook.UserBookID,
+					HasProgressSeconds:   oldBook.HasProgressSeconds || status == "FINISHED",
+					Association:          oldBook.Association,
+					LastStartedSessionID: oldBook.LastStartedSessionID,
+					StartedSessionIDs:    append([]string(nil), oldBook.StartedSessionIDs...),
 				}
 				updated = true
 			} else if !existing.HasProgressSeconds && status == "FINISHED" {
@@ -818,18 +857,27 @@ func (s *State) UpdateBookWithUserBookID(bookID string, progress float64, status
 
 	oldBook, exists := s.Books[bookID]
 	updated := Book{
-		LastProgress:       normalizedProgress,
-		Status:             status,
-		UserBookID:         userBookID,
-		HasProgressSeconds: oldBook.HasProgressSeconds,
-		Association:        oldBook.Association,
+		LastProgress:         normalizedProgress,
+		Status:               status,
+		UserBookID:           userBookID,
+		HasProgressSeconds:   oldBook.HasProgressSeconds,
+		Association:          oldBook.Association,
+		LastStartedSessionID: oldBook.LastStartedSessionID,
+		StartedSessionIDs:    append([]string(nil), oldBook.StartedSessionIDs...),
 	}
 
 	if exists {
 		// LastUpdated records the last semantic state change, so it must not
 		// make an otherwise identical update dirty merely because time passed.
 		updated.LastUpdated = oldBook.LastUpdated
-		if oldBook == updated {
+		if oldBook.LastProgress == updated.LastProgress &&
+			oldBook.LastUpdated == updated.LastUpdated &&
+			oldBook.Status == updated.Status &&
+			oldBook.UserBookID == updated.UserBookID &&
+			oldBook.HasProgressSeconds == updated.HasProgressSeconds &&
+			oldBook.Association == updated.Association &&
+			oldBook.LastStartedSessionID == updated.LastStartedSessionID &&
+			slices.Equal(oldBook.StartedSessionIDs, updated.StartedSessionIDs) {
 			return
 		}
 	}
@@ -877,4 +925,150 @@ func (s *State) IsDirty() bool {
 	defer s.mu.RUnlock()
 
 	return s.dirty
+}
+
+// GetCollectionBindings returns a copy of collection bindings. Collection-sync
+// keys are scoped by source, ABS library, collection, and item identity.
+func (s *State) GetCollectionBindings() map[string]int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.CollectionBindings == nil {
+		return nil
+	}
+	result := make(map[string]int, len(s.CollectionBindings))
+	for k, v := range s.CollectionBindings {
+		result[k] = v
+	}
+	return result
+}
+
+// SetCollectionBinding stores a source/target-scoped item-to-book binding.
+func (s *State) SetCollectionBinding(bindingKey string, bookID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.CollectionBindings == nil {
+		s.CollectionBindings = make(map[string]int)
+	}
+	s.CollectionBindings[bindingKey] = bookID
+	s.dirty = true
+}
+
+// RemoveCollectionBinding removes the binding for the given scoped key.
+func (s *State) RemoveCollectionBinding(bindingKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.CollectionBindings != nil {
+		delete(s.CollectionBindings, bindingKey)
+		s.dirty = true
+	}
+}
+
+// GetCollectionBoundTargets returns a copy of the bound targets.
+func (s *State) GetCollectionBoundTargets() []BoundTarget {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if s.CollectionBoundTargets == nil {
+		return nil
+	}
+	result := make([]BoundTarget, len(s.CollectionBoundTargets))
+	copy(result, s.CollectionBoundTargets)
+	return result
+}
+
+// SetCollectionBoundTargets replaces the bound targets.
+func (s *State) SetCollectionBoundTargets(targets []BoundTarget) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.CollectionBoundTargets = targets
+	s.dirty = true
+}
+
+// GetCollectionOwnerID returns the persisted collection owner ID.
+func (s *State) GetCollectionOwnerID() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.CollectionOwnerID
+}
+
+// SetCollectionOwnerID sets the persisted collection owner ID.
+func (s *State) SetCollectionOwnerID(ownerID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.CollectionOwnerID = ownerID
+	s.dirty = true
+}
+
+// SetLastStartedSession records the ABS listening-session ID whose successful
+// start was applied for the item. It is stored on the base checkpoint so the
+// replay guard survives edition-specific checkpoint churn.
+func (s *State) SetLastStartedSession(itemID, sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if book, exists := s.Books[itemID]; exists {
+		if book.LastStartedSessionID != sessionID {
+			book.LastStartedSessionID = sessionID
+			seen := false
+			for _, id := range book.StartedSessionIDs {
+				if id == sessionID {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				book.StartedSessionIDs = append(book.StartedSessionIDs, sessionID)
+				if len(book.StartedSessionIDs) > 64 {
+					book.StartedSessionIDs = book.StartedSessionIDs[len(book.StartedSessionIDs)-64:]
+				}
+			}
+			s.Books[itemID] = book
+			s.dirty = true
+		}
+	} else {
+		s.Books[itemID] = Book{LastStartedSessionID: sessionID, StartedSessionIDs: []string{sessionID}}
+		s.dirty = true
+	}
+}
+
+// LastStartedSession returns the ABS listening-session ID whose successful
+// start was already applied for the item, and whether one is recorded.
+func (s *State) LastStartedSession(itemID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	book, exists := s.Books[itemID]
+	if !exists || book.LastStartedSessionID == "" {
+		return "", false
+	}
+	return book.LastStartedSessionID, true
+}
+
+// WasSessionStarted reports whether the item has already applied this exact
+// listening session. Keeping a bounded history prevents an older session from
+// being replayed after a newer successful start.
+func (s *State) WasSessionStarted(itemID, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	book, exists := s.Books[itemID]
+	if !exists {
+		return false
+	}
+	if book.LastStartedSessionID == sessionID {
+		return true
+	}
+	for _, id := range book.StartedSessionIDs {
+		if id == sessionID {
+			return true
+		}
+	}
+	return false
 }

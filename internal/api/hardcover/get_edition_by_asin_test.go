@@ -125,7 +125,7 @@ func TestClient_GetEditionByASIN(t *testing.T) {
 			asin: "B09999999",
 			searchResponse: map[string]interface{}{
 				"data": map[string]interface{}{
-					"books": []map[string]interface{}{},
+					"book_mappings": []map[string]interface{}{},
 				},
 			},
 			expectedError: "no book found with ASIN",

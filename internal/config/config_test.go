@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,28 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMergeValuesMapReplacement(t *testing.T) {
+	type nested struct {
+		Aliases map[string][]string
+	}
+	type sample struct {
+		Aliases map[string][]string
+		Nested  nested
+	}
+	dst := sample{
+		Aliases: map[string][]string{"1": {"old"}},
+		Nested:  nested{Aliases: map[string][]string{"1": {"old"}}},
+	}
+	mergeValues(reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&sample{}).Elem())
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Aliases)
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Nested.Aliases)
+
+	src := sample{Aliases: map[string][]string{"2": {"new"}}}
+	mergeValues(reflect.ValueOf(&dst).Elem(), reflect.ValueOf(&src).Elem())
+	assert.Equal(t, src.Aliases, dst.Aliases)
+	assert.Equal(t, map[string][]string{"1": {"old"}}, dst.Nested.Aliases, "empty source keeps the nested map")
+}
 
 func TestLoadConfigFromFile(t *testing.T) {
 	t.Setenv("AUDIOBOOKSHELF_URL", "")
@@ -35,14 +58,66 @@ hardcover:
   token: file-hardcover-token
 `), 0600))
 
+	for _, tc := range []struct {
+		name, intervalEnv string
+		wantInterval      time.Duration
+	}{
+		{name: "YAML interval", wantInterval: 2 * time.Hour},
+		{name: "canonical environment override", intervalEnv: "37m", wantInterval: 37 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SYNC_SYNC_INTERVAL", tc.intervalEnv)
+
+			cfg, err := Load(path)
+			require.NoError(t, err)
+			assert.Equal(t, "8081", cfg.Server.Port)
+			assert.Equal(t, tc.wantInterval, cfg.Sync.SyncInterval)
+			assert.Equal(t, "./test-cache", cfg.Paths.CacheDir)
+			assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
+			assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
+			assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
+		})
+	}
+}
+
+func TestValidateRequiresOnlyAudiobookshelfURL(t *testing.T) {
+	for _, key := range []string{"AUDIOBOOKSHELF_URL", "AUDIOBOOKSHELF_TOKEN", "HARDCOVER_TOKEN"} {
+		t.Setenv(key, "")
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(
+		"audiobookshelf:\n  url: https://abs.example\n  network_trust: allow_private\n",
+	), 0o600))
+
 	cfg, err := Load(path)
-	require.NoError(t, err)
-	assert.Equal(t, "8081", cfg.Server.Port)
-	assert.Equal(t, 2*time.Hour, cfg.Sync.SyncInterval)
-	assert.Equal(t, "./test-cache", cfg.Paths.CacheDir)
-	assert.Equal(t, "https://example.com/audiobookshelf", cfg.Audiobookshelf.URL)
-	assert.Equal(t, "file-audiobookshelf-token", cfg.Audiobookshelf.Token)
-	assert.Equal(t, "file-hardcover-token", cfg.Hardcover.Token)
+	require.NoError(t, err, "a URL alone satisfies startup validation; tokens come from the web UI")
+	assert.Equal(t, "https://abs.example", cfg.Audiobookshelf.URL)
+	assert.Empty(t, cfg.Audiobookshelf.Token)
+	assert.Empty(t, cfg.Hardcover.Token)
+}
+
+func TestValidateRequiresAudiobookshelfURL(t *testing.T) {
+	for _, key := range []string{"AUDIOBOOKSHELF_URL", "AUDIOBOOKSHELF_TOKEN", "HARDCOVER_TOKEN"} {
+		t.Setenv(key, "")
+	}
+
+	_, err := Load("")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "AUDIOBOOKSHELF_URL")
+}
+
+func TestLoadIgnoresRemovedSingleUserConfigKeys(t *testing.T) {
+	t.Setenv("AUDIOBOOKSHELF_URL", "https://abs.example")
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(
+		"server:\n  enable_web_ui: false\nsync:\n  single_user_mode: true\n  single_user_username: legacy\n",
+	), 0o600))
+
+	cfg, err := Load(path)
+	require.NoError(t, err, "removed keys are ignored rather than rejecting the file")
+	assert.Equal(t, "https://abs.example", cfg.Audiobookshelf.URL)
 }
 
 func TestLoadConfigSyncLibrariesFromFile(t *testing.T) {
@@ -132,7 +207,7 @@ func TestAudiobookshelfConfigValidatesAndNormalizesURL(t *testing.T) {
 func TestLoadForToolLayersQuietlyWithoutServiceRequirements(t *testing.T) {
 	for _, key := range []string{
 		"AUDIOBOOKSHELF_URL", "AUDIOBOOKSHELF_TOKEN", "AUDIOBOOKSHELF_NETWORK_TRUST",
-		"AUDIOBOOKSHELF_AUDNEXUS_REGION", "HARDCOVER_TOKEN", "ENABLE_WEB_UI",
+		"AUDIOBOOKSHELF_AUDNEXUS_REGION", "HARDCOVER_TOKEN",
 	} {
 		t.Setenv(key, "")
 	}
@@ -262,6 +337,35 @@ func TestOwnershipRecheckDaysDefaultsAndLoadsOverrides(t *testing.T) {
 			cfg, err := LoadForTool(path)
 			require.NoError(t, err)
 			assert.Equal(t, test.want, cfg.Sync.OwnershipRecheckDays)
+		})
+	}
+}
+
+func TestActiveProgressOnlyDefaultsAndLoadsOverrides(t *testing.T) {
+	t.Setenv("SYNC_ACTIVE_PROGRESS_ONLY", "")
+	cfg, err := LoadForTool("")
+	require.NoError(t, err)
+	assert.False(t, cfg.Sync.ActiveProgressOnly, "the default must keep existing behavior")
+
+	for _, test := range []struct {
+		name string
+		yaml string
+		env  string
+		want bool
+	}{
+		{name: "yaml value", yaml: "sync:\n  active_progress_only: true\n", want: true},
+		{name: "yaml explicit false", yaml: "sync:\n  active_progress_only: false\n", want: false},
+		{name: "environment enables", yaml: "sync:\n  active_progress_only: false\n", env: "true", want: true},
+		{name: "environment disables", yaml: "sync:\n  active_progress_only: true\n", env: "false", want: false},
+		{name: "missing keeps default", yaml: "sync:\n  incremental: true\n", want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("SYNC_ACTIVE_PROGRESS_ONLY", test.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			cfg, err := LoadForTool(path)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, cfg.Sync.ActiveProgressOnly)
 		})
 	}
 }

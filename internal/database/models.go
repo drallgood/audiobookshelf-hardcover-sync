@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 )
@@ -124,19 +125,34 @@ type SyncConfigData struct {
 	SyncWantToRead       bool    `json:"sync_want_to_read"`
 	ProcessUnreadBooks   bool    `json:"process_unread_books"`
 	SyncOwned            bool    `json:"sync_owned"`
+	ActiveProgressOnly   bool    `json:"active_progress_only"`
 	OwnershipRecheckDays *int    `json:"ownership_recheck_days,omitempty"`
 	IncludeEbooks        bool    `json:"include_ebooks"`
 	DryRun               bool    `json:"dry_run"`
 	TestBookFilter       string  `json:"test_book_filter"`
 	TestBookLimit        int     `json:"test_book_limit"`
 	AudnexusRegion       string  `json:"audnexus_region"`
-	incrementalSet       bool
-	syncWantToReadSet    bool
-	processUnreadSet     bool
-	syncOwnedSet         bool
-	includeEbooksSet     bool
-	dryRunSet            bool
-	audnexusRegionSet    bool
+	// Collection sync settings
+	SyncCollections          bool                          `json:"sync_collections"`
+	CollectionOnly           bool                          `json:"collection_only"`
+	CollectionNewestFirst    bool                          `json:"collection_newest_first,omitempty"`
+	CollectionTargets        []config.CollectionTarget     `json:"collection_targets,omitempty"`
+	ListSources              []config.CollectionListSource `json:"list_sources,omitempty"`
+	CollectionAliases        map[string][]string           `json:"collection_aliases,omitempty"`
+	incrementalSet           bool
+	syncWantToReadSet        bool
+	processUnreadSet         bool
+	syncOwnedSet             bool
+	activeProgressOnlySet    bool
+	includeEbooksSet         bool
+	dryRunSet                bool
+	audnexusRegionSet        bool
+	syncCollectionsSet       bool
+	collectionOnlySet        bool
+	collectionNewestFirstSet bool
+	collectionTargetsSet     bool
+	listSourcesSet           bool
+	collectionAliasesSet     bool
 }
 
 // UnmarshalJSON records whether boolean and region fields were sent so profile
@@ -161,9 +177,16 @@ func (s *SyncConfigData) UnmarshalJSON(data []byte) error {
 	s.syncWantToReadSet = false
 	s.processUnreadSet = false
 	s.syncOwnedSet = false
+	s.activeProgressOnlySet = false
 	s.includeEbooksSet = false
 	s.dryRunSet = false
 	s.audnexusRegionSet = false
+	s.syncCollectionsSet = false
+	s.collectionOnlySet = false
+	s.collectionNewestFirstSet = false
+	s.collectionTargetsSet = false
+	s.listSourcesSet = false
+	s.collectionAliasesSet = false
 	for name := range fields {
 		switch {
 		case strings.EqualFold(name, "incremental"):
@@ -174,12 +197,26 @@ func (s *SyncConfigData) UnmarshalJSON(data []byte) error {
 			s.processUnreadSet = true
 		case strings.EqualFold(name, "sync_owned"):
 			s.syncOwnedSet = true
+		case strings.EqualFold(name, "active_progress_only"):
+			s.activeProgressOnlySet = true
 		case strings.EqualFold(name, "include_ebooks"):
 			s.includeEbooksSet = true
 		case strings.EqualFold(name, "dry_run"):
 			s.dryRunSet = true
 		case strings.EqualFold(name, "audnexus_region"):
 			s.audnexusRegionSet = true
+		case strings.EqualFold(name, "sync_collections"):
+			s.syncCollectionsSet = true
+		case strings.EqualFold(name, "collection_only"):
+			s.collectionOnlySet = true
+		case strings.EqualFold(name, "collection_newest_first"):
+			s.collectionNewestFirstSet = true
+		case strings.EqualFold(name, "collection_targets"):
+			s.collectionTargetsSet = true
+		case strings.EqualFold(name, "list_sources"):
+			s.listSourcesSet = true
+		case strings.EqualFold(name, "collection_aliases"):
+			s.collectionAliasesSet = true
 		}
 	}
 	return nil
@@ -191,10 +228,17 @@ func isTrackedSyncConfigField(name string) bool {
 		strings.EqualFold(name, "sync_want_to_read"),
 		strings.EqualFold(name, "process_unread_books"),
 		strings.EqualFold(name, "sync_owned"),
+		strings.EqualFold(name, "active_progress_only"),
 		strings.EqualFold(name, "include_ebooks"),
 		strings.EqualFold(name, "dry_run"),
 		strings.EqualFold(name, "audnexus_region"),
-		strings.EqualFold(name, "ownership_recheck_days"):
+		strings.EqualFold(name, "ownership_recheck_days"),
+		strings.EqualFold(name, "sync_collections"),
+		strings.EqualFold(name, "collection_only"),
+		strings.EqualFold(name, "collection_targets"),
+		strings.EqualFold(name, "list_sources"),
+		strings.EqualFold(name, "collection_aliases"),
+		strings.EqualFold(name, "collection_newest_first"):
 		return true
 	default:
 		return false
@@ -213,19 +257,33 @@ func (s SyncConfigData) IsEmpty() bool {
 		!s.SyncWantToRead &&
 		!s.ProcessUnreadBooks &&
 		!s.SyncOwned &&
+		!s.ActiveProgressOnly &&
 		!s.IncludeEbooks &&
 		!s.DryRun &&
 		!s.incrementalSet &&
 		!s.syncWantToReadSet &&
 		!s.processUnreadSet &&
 		!s.syncOwnedSet &&
+		!s.activeProgressOnlySet &&
 		s.OwnershipRecheckDays == nil &&
 		!s.includeEbooksSet &&
 		!s.dryRunSet &&
 		s.TestBookFilter == "" &&
 		s.TestBookLimit == 0 &&
 		s.AudnexusRegion == "" &&
-		!s.audnexusRegionSet
+		!s.audnexusRegionSet &&
+		!s.SyncCollections &&
+		!s.CollectionOnly &&
+		!s.CollectionNewestFirst &&
+		len(s.CollectionTargets) == 0 &&
+		len(s.ListSources) == 0 &&
+		len(s.CollectionAliases) == 0 &&
+		!s.syncCollectionsSet &&
+		!s.collectionOnlySet &&
+		!s.collectionNewestFirstSet &&
+		!s.collectionTargetsSet &&
+		!s.listSourcesSet &&
+		!s.collectionAliasesSet
 }
 
 // BeforeCreate hook for SyncProfile

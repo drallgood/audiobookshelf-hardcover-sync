@@ -54,7 +54,7 @@ func TestLookupsRequestEditionsOfTheContextReadingFormat(t *testing.T) {
 					require.NoError(t, json.Unmarshal(body, &req))
 					sent = req.Variables
 					w.Header().Set("Content-Type", "application/json")
-					_, _ = w.Write([]byte(`{"data":{"books":[]}}`))
+					_, _ = w.Write([]byte(`{"data":{"books":[],"editions":[],"book_mappings":[]}}`))
 				}))
 				defer server.Close()
 

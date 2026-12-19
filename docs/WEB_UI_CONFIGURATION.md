@@ -1,24 +1,29 @@
 # Web UI Configuration Guide
 
-This guide explains how to configure the optional web UI for audiobookshelf-hardcover-sync, allowing you to choose between headless mode and multi-user web UI mode.
+This guide explains how to configure the audiobookshelf-hardcover-sync web UI. The
+web UI is always enabled and is the only supported operating mode. The previous
+headless mode (`enable_web_ui: false`) has been removed.
 
 ## Overview
 
-The application supports two distinct operating modes. The existing headless configuration remains supported and is still the default:
+The application always runs the multi-user web UI. At startup it requires only
+`AUDIOBOOKSHELF_URL`; Audiobookshelf and Hardcover tokens are configured per
+profile in the web UI, or carried in from an existing `config.yaml` by the
+automatic migration described below.
 
-1. **Headless Mode** - `enable_web_ui: false` (default)
-2. **Web UI Mode** (multi-user) - `enable_web_ui: true`
-
-## Configuration Methods
+## Configuration
 
 ### Environment Variables
 
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
-| `ENABLE_WEB_UI` | Enable/disable web UI | `false` | No |
 | `AUDIOBOOKSHELF_URL` | Audiobookshelf server URL | - | Yes |
-| `AUDIOBOOKSHELF_TOKEN` | Audiobookshelf API token | - | Only for headless mode |
-| `HARDCOVER_TOKEN` | Hardcover API token | - | Only for headless mode |
+| `AUDIOBOOKSHELF_TOKEN` | Audiobookshelf API token, used to seed the default profile during migration | - | No |
+| `HARDCOVER_TOKEN` | Hardcover API token, used to seed the default profile during migration | - | No |
+| `PORT` | HTTP server port | `8080` | No |
+
+The `ENABLE_WEB_UI` environment variable and the `server.enable_web_ui` config
+key have been removed. They are ignored if present.
 
 ### Configuration File
 
@@ -26,109 +31,48 @@ Add the following to your `config.yaml`:
 
 ```yaml
 server:
-  port: 8080                    # HTTP server port
-  enable_web_ui: true          # Enable web UI (default: false)
+  port: 8080                   # HTTP server port
   shutdown_timeout: 30s        # Graceful shutdown timeout
 
-# Headless mode configuration (when enable_web_ui: false)
 audiobookshelf:
   url: "https://audiobookshelf.example.com"
+  # Optional: seeds the default profile on first start (migration)
   token: "your-audiobookshelf-token"
 
 hardcover:
+  # Optional: seeds the default profile on first start (migration)
   token: "your-hardcover-token"
 ```
 
-## Mode Comparison
+## Operating Model
 
-### Headless Mode (`enable_web_ui: false`)
+The web UI is always available at `http://localhost:8080`:
 
-**Characteristics:**
-- Preserves the existing configuration and startup behavior
-- No web interface
-- Requires tokens at startup
-- Uses environment variables or config file for configuration
-- Runs as a background service
-
-**Use Cases:**
-- Simple deployments
-- Docker containers with environment variables
-- Automated scripts
-- Background service deployments
-
-**Required Configuration:**
-```bash
-AUDIOBOOKSHELF_URL=https://audiobookshelf.example.com
-AUDIOBOOKSHELF_TOKEN=your-audiobookshelf-token
-HARDCOVER_TOKEN=your-hardcover-token
-```
-
-### Web UI Mode (`enable_web_ui: true`)
-
-**Characteristics:**
-- Modern web interface at `http://localhost:8080`
 - Multi-user support with individual token management
 - REST API endpoints
 - Real-time monitoring
-- No token requirements at startup (configured via web UI)
 - Encrypted token storage
+- Tokens configured per profile in the web UI
 
-**Use Cases:**
-- Multi-user environments
-- Manual token management
-- Real-time monitoring needs
-- REST API integration
-- Modern deployments
+### Periodic sync
 
-**Required Configuration:**
-```bash
-AUDIOBOOKSHELF_URL=https://audiobookshelf.example.com
-# No tokens required - configured via web UI
-```
+Periodic sync is driven by `sync.sync_interval` (default `1h`) and runs for every
+profile. Pass `--server-only` to run the web UI without starting the periodic
+sync scheduler; you can then trigger syncs from the UI or API.
 
-## Migration Guide
+## Migration from headless mode
 
-### Upgrading from Headless to Web UI Mode
+On first start, if a `config.yaml` containing `audiobookshelf`/`hardcover`
+configuration exists and no sync profiles exist yet, the app automatically
+creates a default profile from it and writes a timestamped backup of the config
+file next to it. Open the web UI to review the default profile or add more.
 
-1. **Update Configuration:**
-   ```yaml
-   server:
-     enable_web_ui: true
-   ```
-
-2. **Restart Application:**
-   ```bash
-   ./audiobookshelf-hardcover-sync --server-only
-   ```
-
-3. **Access Web Interface:**
-   - Open `http://localhost:8080` in your browser
-   - Your existing configuration is automatically migrated
-   - Create users with their individual tokens
-
-### Downgrading from Web UI to Headless Mode
-
-1. **Update Configuration:**
-   ```yaml
-   server:
-     enable_web_ui: false
-   ```
-
-2. **Add Required Tokens:**
-   ```yaml
-   audiobookshelf:
-     url: "https://audiobookshelf.example.com"
-     token: "your-audiobookshelf-token"
-
-   hardcover:
-     token: "your-hardcover-token"
-   ```
-
-3. **Restart Application**
+After migration, tokens are managed through the web UI; the token values in
+`config.yaml` are only read the first time a profile is created.
 
 ## Examples
 
-### Docker with Web UI
+### Docker
 
 ```yaml
 version: '3.8'
@@ -136,7 +80,6 @@ services:
   audiobookshelf-sync:
     image: audiobookshelf-hardcover-sync:latest
     environment:
-      - ENABLE_WEB_UI=true
       - AUDIOBOOKSHELF_URL=https://audiobookshelf.example.com
     ports:
       - "8080:8080"
@@ -144,64 +87,32 @@ services:
       - ./data:/app/data
 ```
 
-### Docker with Headless Mode
+### Command Line
 
-```yaml
-version: '3.8'
-services:
-  audiobookshelf-sync:
-    image: audiobookshelf-hardcover-sync:latest
-    environment:
-      - AUDIOBOOKSHELF_URL=https://audiobookshelf.example.com
-      - AUDIOBOOKSHELF_TOKEN=your-audiobookshelf-token
-      - HARDCOVER_TOKEN=your-hardcover-token
-    volumes:
-      - ./data:/app/data
-```
-
-### Command Line Examples
-
-**Web UI Mode:**
 ```bash
-# Using environment variable
-ENABLE_WEB_UI=true ./audiobookshelf-hardcover-sync --audiobookshelf-url https://audiobookshelf.example.com --server-only
+# Web UI plus periodic sync
+./audiobookshelf-hardcover-sync --audiobookshelf-url https://audiobookshelf.example.com
 
-# Using config file
+# Web UI only, no periodic sync scheduler
 ./audiobookshelf-hardcover-sync --config config.yaml --server-only
-```
-
-**Headless Mode:**
-```bash
-# Using environment variables
-./audiobookshelf-hardcover-sync \
-  --audiobookshelf-url https://audiobookshelf.example.com \
-  --audiobookshelf-token your-token \
-  --hardcover-token your-token
-
-# Using config file
-./audiobookshelf-hardcover-sync --config config.yaml
 ```
 
 ## Troubleshooting
 
 ### Common Issues
 
-1. **"Required configuration values are missing"**
-   - Headless mode: Ensure both tokens are provided
-   - Web UI mode: Only requires `AUDIOBOOKSHELF_URL`
+1. **"Required configuration fields are missing: AUDIOBOOKSHELF_URL"**
+   - Set `AUDIOBOOKSHELF_URL` (or `audiobookshelf.url`). Tokens are not required
+     at startup; configure them per profile in the web UI.
 
-2. **"Web UI disabled" message**
-   - Check that `ENABLE_WEB_UI=true` or `enable_web_ui: true` is set
-
-3. **Port conflicts**
-   - Change port with `PORT=8081` or `server.port: 8081`
+2. **Port conflicts**
+   - Change the port with `PORT=8081` or `server.port: 8081`
 
 ### Configuration Validation
 
-The application validates configuration based on the selected mode:
-
-- **Headless mode:** Requires `AUDIOBOOKSHELF_URL`, `AUDIOBOOKSHELF_TOKEN`, and `HARDCOVER_TOKEN`
-- **Web UI mode:** Requires only `AUDIOBOOKSHELF_URL` (tokens configured via web UI)
+The application requires `AUDIOBOOKSHELF_URL` at startup. Audiobookshelf and
+Hardcover tokens are configured through the web UI, so they are not required to
+start the service.
 
 ### Debug Mode
 
@@ -213,7 +124,6 @@ LOG_LEVEL=debug ./audiobookshelf-hardcover-sync --config config.yaml
 
 ## Security Considerations
 
-- **Web UI Mode:** Tokens are encrypted at rest using AES-256-GCM
-- **Headless Mode:** Tokens are stored in environment variables or config files
-- **HTTPS:** Use HTTPS in production (configure reverse proxy)
-- **Authentication:** Consider enabling authentication for web UI mode
+- Tokens are encrypted at rest using AES-256-GCM
+- **HTTPS:** Use HTTPS in production (configure a reverse proxy)
+- **Authentication:** Enable authentication for the web UI to restrict access

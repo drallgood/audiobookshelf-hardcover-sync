@@ -1,0 +1,42 @@
+{
+  "total": 2,
+  "numPages": 1,
+  "page": 0,
+  "itemsPerPage": 50,
+  "sessions": [
+    {
+      "id": "session1",
+      "userId": "user1",
+      "libraryItemId": "book1",
+      "mediaType": "book",
+      "mediaMetadata": {
+        "title": "Test Book",
+        "authorName": "Test Author"
+      },
+      "duration": 3600,
+      "currentTime": 1800,
+      "timeListening": 1800,
+      "startedAt": 1699996400000,
+      "updatedAt": 1700000000000
+    },
+    {
+      "id": "session2",
+      "userId": "user1",
+      "libraryItemId": "book2",
+      "mediaType": "book",
+      "mediaMetadata": {
+        "title": "Second Book",
+        "authors": [
+          {
+            "name": "Another Author"
+          }
+        ]
+      },
+      "duration": 7200,
+      "currentTime": 3600,
+      "timeListening": 3600,
+      "startedAt": 1699996500000,
+      "updatedAt": 1700000100000
+    }
+  ]
+}

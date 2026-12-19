@@ -90,6 +90,60 @@ func TestProfileMismatchExportsRemainIsolated(t *testing.T) {
 	}
 }
 
+func TestProfileCollectionEnablementPreservesPersistedModes(t *testing.T) {
+	service, db := newStatusLookupService(t)
+	for _, test := range []struct {
+		name                    string
+		persisted               string
+		wantEnabled             bool
+		wantOnly                bool
+		wantNewestFirst         bool
+		wantPersistedEnablement bool
+	}{
+		{
+			name:                    "v4.1.0 normal profile",
+			persisted:               `{"sync_collections":false,"collection_only":false}`,
+			wantPersistedEnablement: false,
+		},
+		{
+			name:                    "existing enabled profile",
+			persisted:               `{"sync_collections":true,"collection_only":false,"collection_newest_first":true}`,
+			wantEnabled:             true,
+			wantNewestFirst:         true,
+			wantPersistedEnablement: true,
+		},
+		{
+			name:        "collection-only profile with disabled flag",
+			persisted:   `{"sync_collections":false,"collection_only":true}`,
+			wantEnabled: true,
+			wantOnly:    true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			profileID := "collection-" + strings.ReplaceAll(test.name, " ", "-")
+			require.NoError(t, service.repository.CreateProfile(
+				profileID, test.name, "http://audiobookshelf.invalid", "abs-token", "hc-token", database.SyncConfigData{},
+			))
+			require.NoError(t, db.Model(&database.SyncProfileConfig{}).
+				Where("profile_id = ?", profileID).
+				Update("sync_config", test.persisted).Error)
+
+			profile, err := service.GetProfile(profileID)
+			require.NoError(t, err)
+			require.NotNil(t, profile)
+			effective := service.createProfileSpecificConfig(profile)
+			require.Equal(t, test.wantEnabled, effective.Sync.Collections.Enabled)
+			require.Equal(t, test.wantOnly, effective.Sync.Collections.Only)
+			require.Equal(t, test.wantNewestFirst, effective.Sync.Collections.NewestFirst)
+			require.Equal(t, test.wantPersistedEnablement, profile.SyncConfig.SyncCollections)
+
+			var stored database.SyncProfileConfig
+			require.NoError(t, db.Where("profile_id = ?", profileID).First(&stored).Error)
+			require.Equal(t, test.persisted, stored.SyncConfig, "runtime defaults must not rewrite persisted API settings")
+		})
+	}
+}
+
 func TestGetSyncRunSnapshotUsesCurrentRunWithoutProfileHydration(t *testing.T) {
 	service, db := newStatusLookupService(t)
 	profileID := "profile-a"
@@ -1860,6 +1914,17 @@ func TestProfileConfigAudnexusRegionFallsBackToGlobalConfig(t *testing.T) {
 		"a profile's own region preference should win over the global fallback")
 }
 
+func TestProfileConfigIgnoresLegacySyncInterval(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	service.globalConfig.Sync.SyncInterval = 2 * time.Hour
+
+	profile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "legacy-interval-profile"},
+		SyncConfig: database.SyncConfigData{SyncInterval: "6h"},
+	}
+	require.Equal(t, 2*time.Hour, service.createProfileSpecificConfig(profile).Sync.SyncInterval)
+}
+
 func TestProfileOwnershipRecheckDaysDefaultZeroAndValidation(t *testing.T) {
 	service, _ := newStatusLookupService(t)
 	const legacyID = "ownership-recheck-legacy"
@@ -2449,4 +2514,94 @@ func newStatusLookupService(t *testing.T) (*MultiUserService, *gorm.DB) {
 	require.NoError(t, err)
 	repo := database.NewRepository(db, encryptor, logger.Get())
 	return NewMultiUserService(repo, config.DefaultConfig(), logger.Get()), db.GetDB()
+}
+
+func TestCollectionProfileActive(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	require.False(t, service.collectionProfileActive("missing"))
+
+	create := func(id string, cfg database.SyncConfigData) {
+		t.Helper()
+		require.NoError(t, service.repository.CreateProfile(id, id, "http://abs.example", "", "", cfg))
+	}
+	create("disabled", database.SyncConfigData{})
+	require.False(t, service.collectionProfileActive("disabled"))
+
+	create("no-targets", database.SyncConfigData{SyncCollections: true})
+	require.False(t, service.collectionProfileActive("no-targets"))
+
+	create("enabled", database.SyncConfigData{
+		SyncCollections:   true,
+		CollectionTargets: []config.CollectionTarget{{LibraryName: "Audiobooks", CollectionName: "Want to Read"}},
+	})
+	require.True(t, service.collectionProfileActive("enabled"))
+
+	create("list-only", database.SyncConfigData{
+		CollectionOnly: true,
+		ListSources:    []config.CollectionListSource{{ListID: 1, LibraryName: "Audiobooks", CollectionName: "Reading Queue"}},
+	})
+	require.True(t, service.collectionProfileActive("list-only"))
+
+	require.NoError(t, service.repository.DeleteProfile("enabled"))
+	require.False(t, service.collectionProfileActive("enabled"), "a soft-deleted profile is inactive")
+}
+
+func TestProfileActiveProgressOnlyMappingAndPersistence(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	const profileID = "active-progress-mapping"
+
+	require.NoError(t, service.CreateProfile(
+		profileID,
+		"Active progress profile",
+		"http://audiobookshelf",
+		"abs-token",
+		"hc-token",
+		database.SyncConfigData{ActiveProgressOnly: true},
+	))
+	profile, err := service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly)
+	require.True(t, service.createProfileSpecificConfig(profile).Sync.ActiveProgressOnly,
+		"the profile setting must reach the runtime sync config")
+
+	// An omitted field preserves the saved value.
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		database.SyncConfigData{SyncOwned: true},
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly, "omitted fields preserve the saved value")
+	require.True(t, profile.SyncConfig.SyncOwned)
+
+	// An explicit false clears the saved value.
+	var clearRequest struct {
+		SyncConfig database.SyncConfigData `json:"sync_config"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_config":{"active_progress_only":false}}`), &clearRequest))
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		clearRequest.SyncConfig,
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.ActiveProgressOnly, "an explicit false clears the saved value")
+	require.False(t, service.createProfileSpecificConfig(profile).Sync.ActiveProgressOnly)
+
+	// A legacy profile without the field defaults to false.
+	legacyProfile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "legacy-active-progress"},
+		SyncConfig: database.SyncConfigData{},
+	}
+	require.False(t, service.createProfileSpecificConfig(legacyProfile).Sync.ActiveProgressOnly,
+		"a missing field must default to false")
 }

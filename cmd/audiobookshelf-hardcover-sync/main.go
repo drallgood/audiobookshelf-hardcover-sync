@@ -1,5 +1,5 @@
 // audiobookshelf-hardcover-sync is the main service for syncing Audiobookshelf with Hardcover.
-// It provides both a long-running service with periodic syncs and a one-time sync option.
+// It runs the web UI and a long-running service with periodic syncs.
 package main
 
 import (
@@ -123,12 +123,6 @@ func main() {
 
 	if flags.dryRun.value {
 		os.Setenv("DRY_RUN", "true")
-	}
-
-	// Run one-time sync if requested
-	if flags.oneTimeSync.value {
-		RunOneTimeSync(flags)
-		return
 	}
 
 	// Set up signal handling
@@ -310,30 +304,23 @@ func main() {
 	} else {
 		log.Info("Authentication system disabled", nil)
 	}
-	// Conditionally launch web UI based on configuration
-	var srv *server.Server
-	if cfg.Server.EnableWebUI {
-		// Create HTTP server with multi-user and authentication support
-		srv = server.New(fmt.Sprintf(":%s", cfg.Server.Port), multiUserService, authService, log)
-
-		// Start the HTTP server
-		go func() {
-			log.Info("Starting HTTP server with web UI", map[string]interface{}{
-				"port":   cfg.Server.Port,
-				"web_ui": true,
-			})
-
-			// Start the server
-			if err := srv.Start(); err != nil && err != http.ErrServerClosed {
-				errCh <- fmt.Errorf("failed to start server: %w", err)
-			}
-		}()
-	} else {
-		// Web UI disabled - log informational message
-		log.Info("Web UI disabled - running in single-user mode", map[string]interface{}{
-			"web_ui": false,
+	// Launch the web UI server with multi-user and authentication support.
+	if !cfg.Authentication.Enabled {
+		log.Warn("Web UI authentication is disabled; anyone who can reach this port can manage profiles, read synced tokens, and trigger syncs. Enable authentication or restrict network access.", map[string]interface{}{
+			"port": cfg.Server.Port,
 		})
 	}
+	srv := server.New(fmt.Sprintf(":%s", cfg.Server.Port), multiUserService, authService, log)
+	go func() {
+		log.Info("Starting HTTP server", map[string]interface{}{
+			"port": cfg.Server.Port,
+		})
+
+		// Start the server
+		if err := srv.Start(); err != nil && err != http.ErrServerClosed {
+			errCh <- fmt.Errorf("failed to start server: %w", err)
+		}
+	}()
 
 	// Start periodic sync for all users if enabled
 	if !flags.serverOnly.value && cfg.Sync.SyncInterval > 0 {
@@ -458,51 +445,48 @@ func main() {
 		})
 	}
 
-	// Shutdown HTTP server with configured timeout (only if web UI is enabled)
-	if cfg.Server.EnableWebUI && srv != nil {
-		log.Debug("Initiating graceful shutdown...", map[string]interface{}{
-			"timeout": cfg.Server.ShutdownTimeout.String(),
-		})
+	// Shutdown HTTP server with configured timeout.
+	log.Debug("Initiating graceful shutdown...", map[string]interface{}{
+		"timeout": cfg.Server.ShutdownTimeout.String(),
+	})
 
-		serverShutdownCtx, serverCancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
-		err := srv.Shutdown(serverShutdownCtx)
-		serverCancel()
-		if err != nil {
-			log.Error("Error during server shutdown", map[string]interface{}{
-				"error": err.Error(),
-			})
-		}
-	} else {
-		log.Debug("Web UI disabled - no HTTP server to shutdown", nil)
+	serverShutdownCtx, serverCancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+	err = srv.Shutdown(serverShutdownCtx)
+	serverCancel()
+	if err != nil {
+		log.Error("Error during server shutdown", map[string]interface{}{
+			"error": err.Error(),
+		})
 	}
 
 	log.Info("Shutdown completed", nil)
 }
-
-// RunOneTimeSync is defined in cli.go
 
 func showHelp() {
 	fmt.Println("Audiobookshelf to Hardcover Sync")
 	fmt.Println("\nUsage:")
 	fmt.Println("  audiobookshelf-hardcover-sync [flags]")
 
-	fmt.Println("\nRequired Configuration (can be provided via flags or environment variables):")
+	fmt.Println("\nRequired Configuration:")
 	fmt.Println("  --audiobookshelf-url URL")
 	fmt.Println("  \tAudiobookshelf server URL")
 	fmt.Println("  \tEnvironment: AUDIOBOOKSHELF_URL")
-
-	fmt.Println("  --audiobookshelf-token TOKEN")
-	fmt.Println("  \tAudiobookshelf API token")
-	fmt.Println("  \tEnvironment: AUDIOBOOKSHELF_TOKEN")
-
-	fmt.Println("  --hardcover-token TOKEN")
-	fmt.Println("  \tHardcover API token")
-	fmt.Println("  \tEnvironment: HARDCOVER_TOKEN")
 
 	fmt.Println("\nOptional Configuration:")
 	fmt.Println("  --config FILE")
 	fmt.Println("  \tPath to config file (YAML/JSON)")
 	fmt.Println("  \tEnvironment: CONFIG_PATH")
+
+	fmt.Println("  --audiobookshelf-token TOKEN")
+	fmt.Println("  \tAudiobookshelf API token; seeds the default profile on first start")
+	fmt.Println("  \tEnvironment: AUDIOBOOKSHELF_TOKEN")
+
+	fmt.Println("  --hardcover-token TOKEN")
+	fmt.Println("  \tHardcover API token; seeds the default profile on first start")
+	fmt.Println("  \tEnvironment: HARDCOVER_TOKEN")
+
+	fmt.Println("  --server-only")
+	fmt.Println("  \tRun the web UI without the periodic sync scheduler")
 
 	fmt.Println("  --sync-interval DURATION")
 	fmt.Println("  \tInterval between syncs (e.g., 1h, 30m, 0 to disable)")

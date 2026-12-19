@@ -27,7 +27,7 @@ type AudiobookshelfClientInterface interface {
 	GetLibraries(ctx context.Context) ([]audiobookshelf.AudiobookshelfLibrary, error)
 	GetLibraryItems(ctx context.Context, libraryID string) ([]models.AudiobookshelfBook, error)
 	GetUserProgress(ctx context.Context) (*models.AudiobookshelfUserProgress, error)
-	GetListeningSessions(ctx context.Context, since time.Time) ([]models.AudiobookshelfBook, error)
+	GetListeningSessions(ctx context.Context, since time.Time) ([]models.AudiobookshelfListeningSession, error)
 }
 
 // MockAudiobookshelfClient is a mock implementation of the AudiobookshelfClientInterface
@@ -63,12 +63,12 @@ func (m *MockAudiobookshelfClient) GetUserProgress(ctx context.Context) (*models
 }
 
 // GetListeningSessions mocks the GetListeningSessions method
-func (m *MockAudiobookshelfClient) GetListeningSessions(ctx context.Context, since time.Time) ([]models.AudiobookshelfBook, error) {
+func (m *MockAudiobookshelfClient) GetListeningSessions(ctx context.Context, since time.Time) ([]models.AudiobookshelfListeningSession, error) {
 	args := m.Called(ctx, since)
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
 	}
-	return args.Get(0).([]models.AudiobookshelfBook), args.Error(1)
+	return args.Get(0).([]models.AudiobookshelfListeningSession), args.Error(1)
 }
 
 // TestProcessLibrary tests the processLibrary function

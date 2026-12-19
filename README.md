@@ -30,13 +30,12 @@ The web interface supports desktop Chrome 84+, Edge 84+, Firefox 74+, and Safari
 
 ### Quick Start (Multi-User)
 
-1. **Start the application with web UI enabled**:
+1. **Start the application**:
    ```bash
-   # Using environment variable
-   ENABLE_WEB_UI=true ./audiobookshelf-hardcover-sync --server-only
-   
-   # Using config file (recommended)
-   # Set enable_web_ui: true in your config.yaml
+   # Web UI plus periodic sync
+   ./audiobookshelf-hardcover-sync
+
+   # Web UI only, without the periodic sync scheduler
    ./audiobookshelf-hardcover-sync --server-only
    ```
 
@@ -324,6 +323,40 @@ entries. `sync_want_to_read` separately enables setting matched books to
 **Want to Read**. With unread processing disabled, sync skips these books before
 matching, regardless of the want-to-read setting.
 
+### Mirror Hardcover lists to Audiobookshelf collections
+
+Collection mirroring is off by default. It reads Hardcover and updates manual
+collections in Audiobookshelf. It only adds books you already have in the
+configured library. It keeps manually added members and removes only members
+that the mirror added and can verify have left the source list.
+
+- Use `sync.collections.targets` for Hardcover Want to Read. Set
+  `sync.collections.newest_first` to put the most recent Hardcover additions
+  first. Otherwise, sync retains the order of existing members.
+- Use `sync.collections.list_sources` for lists you own. Each source needs
+  `list_id`, `library_name`, and `collection_name`. Save your order in
+  Hardcover. A temporary sort does not change the saved positions.
+- Set `sync.collections.enabled` to mirror collections alongside progress.
+  Set `sync.collections.only` to mirror collections without updating progress.
+  Neither setting changes `sync_want_to_read`, which sends unread books in the
+  other direction.
+
+In the web UI, choose a mode under **Hardcover collection sync** in the profile
+form. Set the Want to Read targets and add manual lists if needed. If Hardcover
+and Audiobookshelf use different ASINs for a verified recording, enter the pair
+under **Verified ASIN aliases**. The profile API exposes the same settings as
+`sync_collections`, `collection_only`, `collection_newest_first`,
+`collection_targets`, `list_sources`, and `collection_aliases`.
+
+Run in dry-run mode first. Open **View Details**, then **Collection Sync**, to
+check the proposed changes before allowing writes. Use one writer per collection.
+
+Deleting a profile or clearing all of its targets releases that profile's
+reservations. A profile whose saved settings disable collection sync is treated
+as inactive, so another profile can replace its claims. If a profile was removed
+outside the app, delete its entry from `<data_dir>/collection-ownership.json` and
+restart the service.
+
 Synced and already-current books show a plain `Match method:` label:
 
 | Label | Meaning |
@@ -467,6 +500,7 @@ The project follows standard Go project layout:
 - **Full Library Sync**: Syncs your entire Audiobookshelf library with Hardcover
 - **Smart Status Management**: Automatically sets "Want to Read", "Currently Reading", and "Read" status based on progress
 - **Ownership Tracking**: Marks synced books as "owned" to distinguish from wishlist items. A confirmed result is remembered with the saved match for `sync.ownership_recheck_days` (default: 30 days; `0` checks whenever ownership is reconciled); changing the Hardcover token or loading older state requires a fresh check when ownership is next reconciled
+- **Active Progress Only** (optional): When `sync.active_progress_only` is enabled, reading progress is written only from recent listening sessions. Finished, unread, and stale items are reconciled for ownership without creating or changing reads. Set it in the profile, or enable it in the web UI as "Only sync active reading progress". `SYNC_ACTIVE_PROGRESS_ONLY` and the YAML value seed the single-user profile during migration; existing profiles use their stored setting. Ownership marking is independent of this setting.
 - **Incremental Sync**: Efficient state-based syncing to only process changed books
   - Tracks sync state between runs
   - Configurable minimum change threshold
@@ -834,6 +868,7 @@ sync:
   minimum_progress: 0.01  # Minimum progress threshold (0.0 to 1.0). Audiobooks with positive progress below it skip Hardcover requests; zero-progress books may still match when process_unread_books is enabled for attention or want-to-read handling
   sync_want_to_read: true  # Sync books with 0% progress as "Want to Read"
   sync_owned: true        # Mark synced books as owned in Hardcover
+  active_progress_only: false  # Sync progress only from recent listening sessions; ownership is unaffected
   ownership_recheck_days: 30  # Reuse ownership confirmations for this many days; 0 checks every time ownership is processed
   include_ebooks: false    # Include ebook-only Audiobookshelf items in sync
   process_unread_books: false  # Process books with 0% progress for mismatches and want-to-read status
@@ -936,71 +971,76 @@ connect directly and do not use `HTTP_PROXY`, `HTTPS_PROXY`, or
 | `RATE_LIMIT_RATE` | Minimum time between Hardcover API requests | unset | `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | unset | `1` |
 
-**Headless Mode** - Existing configuration-file and environment-variable setup (web UI disabled):
+### Configuration
 
-### Configuration Modes
+The application always runs the multi-user web UI. At startup it requires only
+`AUDIOBOOKSHELF_URL`; Audiobookshelf and Hardcover tokens are configured per
+profile in the web UI, or carried into the default profile from an existing
+`config.yaml` by the automatic migration.
 
-The application supports two distinct operating modes controlled by the `enable_web_ui` configuration option:
+> Note: The Hardcover client is created with a unified configuration (NewClientWithConfig), honoring `hardcover.base_url` and `rate_limit.*` settings.
 
-#### Web UI Mode (Multi-User) - `enable_web_ui: true`
-- **Modern web interface** at `http://localhost:8080`
-- **Multi-user support** with individual token management
-- **REST API** for programmatic access
-- **Real-time monitoring** and control
-- **No token requirements** at startup (tokens configured via web UI)
+#### Automatic Sync Schedule
 
-#### Headless Mode - `enable_web_ui: false` (default)
-- **Backward compatible** with existing setups
-- **Environment variable/configuration file** based token management
-- **No web interface** - runs as a service only
-- **Requires tokens** at startup via environment variables or config file
+The global `sync.sync_interval` setting controls how often all profiles sync
+(default: `1h`). Set it in `config.yaml`, with the `SYNC_SYNC_INTERVAL`
+environment variable, or with the `--sync-interval` flag, then restart the
+service. `SYNC_INTERVAL` remains a legacy alias; a valid `SYNC_SYNC_INTERVAL`
+value takes precedence. Profiles cannot have separate schedules, and any
+previously saved profile interval is ignored.
 
-> Note: In both single-user and multi-user modes, the Hardcover client is created with a unified configuration (NewClientWithConfig), honoring `hardcover.base_url` and `rate_limit.*` settings.
+When automatic syncing is enabled, the service attempts an initial sync for
+each profile about five seconds after startup, without waiting for the regular
+interval. With `--server-only`, neither startup nor periodic syncs run.
 
-### Configuration Options
+For profiles that sync reading progress, both startup and periodic syncs use
+each profile's **Enable Incremental Sync** setting. Turn it off to run a full
+progress sync; there is no separate schedule for occasional full syncs
+alongside incremental runs.
 
 #### Environment Variables
-- `ENABLE_WEB_UI`: Enable/disable web UI (`true`/`false`, default: `false`)
 - `AUDIOBOOKSHELF_URL`: Audiobookshelf server URL (required)
-- `AUDIOBOOKSHELF_TOKEN`: Audiobookshelf API token (required for single-user mode)
 - `AUDIOBOOKSHELF_NETWORK_TRUST`: Deployment-wide ABS destination policy
   (`allow_private` by default or `public_only`)
 - `AUDIOBOOKSHELF_AUDNEXUS_REGION`: Legacy Audnexus setting; used as the default region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`.
-- `HARDCOVER_TOKEN`: Hardcover API token (required for single-user mode)
+- `AUDIOBOOKSHELF_TOKEN`: Audiobookshelf API token, used to seed the default profile during migration (optional)
+- `HARDCOVER_TOKEN`: Hardcover API token, used to seed the default profile during migration (optional)
+
+The `ENABLE_WEB_UI` environment variable and `server.enable_web_ui` config key were removed and are ignored if present.
 
 #### Config File
 ```yaml
 server:
   port: 8080
-  enable_web_ui: true  # Enable web UI for multi-user mode
   shutdown_timeout: 30s
 
-# Single-user mode (when enable_web_ui: false)
 audiobookshelf:
   url: "https://audiobookshelf.example.com"
-  token: "your-audiobookshelf-token"
+  token: "your-audiobookshelf-token"   # optional: seeds the default profile on first start
 
 hardcover:
-  token: "your-hardcover-token"
+  token: "your-hardcover-token"         # optional: seeds the default profile on first start
 ```
 
 | Variable | Description | Maps to config | Notes |
 |----------|-------------|----------------|-------|
 | `CONFIG_PATH` | Path to config file | - | `./config.yaml` |
-| `AUDIOBOOKSHELF_URL` | URL of your AudiobookShelf instance | `audiobookshelf.url` | Legacy mode only |
-| `AUDIOBOOKSHELF_TOKEN` | AudiobookShelf API token | `audiobookshelf.token` | Legacy mode only |
-| `AUDIOBOOKSHELF_AUDNEXUS_REGION` | Legacy Audnexus setting | `audiobookshelf.audnexus_region` | Fallback region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`; carried into the default profile during single-user config migration. |
-| `HARDCOVER_TOKEN` | Hardcover API token | `hardcover.token` | Legacy mode only |
+| `AUDIOBOOKSHELF_URL` | URL of your AudiobookShelf instance | `audiobookshelf.url` | Required |
+| `AUDIOBOOKSHELF_TOKEN` | AudiobookShelf API token | `audiobookshelf.token` | Seeds the default profile during migration |
+| `AUDIOBOOKSHELF_AUDNEXUS_REGION` | Legacy Audnexus setting | `audiobookshelf.audnexus_region` | Fallback region for sync, edition drafts, and edition creation when a profile has no `sync_config.audnexus_region`; carried into the default profile during migration. |
+| `HARDCOVER_TOKEN` | Hardcover API token | `hardcover.token` | Seeds the default profile during migration |
 | `HARDCOVER_BASE_URL` | Hardcover API base URL | `hardcover.base_url` | Override default endpoint |
 | `RATE_LIMIT_RATE` | Min time between requests | `rate_limit.rate` | e.g. `2s` (30 rpm) |
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | `rate_limit.max_concurrent` | e.g. `1` |
-| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy mode only |
-| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Legacy mode only; set per profile in service mode |
-| `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Legacy mode only |
-| `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Legacy mode only |
-| `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Legacy mode only |
+| `SYNC_SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Global scheduler interval |
+| `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy alias |
+| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Global default; set per profile in the web UI |
+| `SYNC_ACTIVE_PROGRESS_ONLY` | Seed active-progress-only for the single-user profile during migration | `sync.active_progress_only` | Existing profiles use their saved profile value; set it in the web UI |
+| `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Global default |
+| `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Global default |
+| `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Global default |
 
-> **💡 Tip**: Set `sync_config.audnexus_region` on each profile for sync, draft, and create lookups. When a profile has no region preference, these fall back to the legacy `audiobookshelf.audnexus_region` setting, which is also carried into the default profile when a single-user config is migrated.
+> **💡 Tip**: Set `sync_config.audnexus_region` on each profile for sync, draft, and create lookups. When a profile has no region preference, these fall back to the legacy `audiobookshelf.audnexus_region` setting, which is also carried into the default profile during migration.
 
 The profile region preference chooses the first marketplace to check, not the ASIN's
 assumed origin. Profile configuration updates preserve omitted settings;

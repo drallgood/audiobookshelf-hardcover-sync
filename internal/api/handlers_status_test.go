@@ -1411,3 +1411,77 @@ func TestRunDetailsKeepsHistoricalSnapshotWhenEditionAnnotationFails(t *testing.
 	require.Nil(t, body.Data.BookOutcomes[0].EditionAction)
 	require.Equal(t, snapshot.OutcomeCounts, body.Data.OutcomeCounts)
 }
+
+func TestActiveProgressOnlyProfileConfigBoundary(t *testing.T) {
+	fixture := newStatusServiceFixture(t, "http://hardcover.invalid")
+	const profileID = "active-progress-api-profile"
+	require.NoError(t, fixture.repo.CreateProfile(
+		profileID,
+		"Active progress profile",
+		"http://audiobookshelf.invalid",
+		"abs-token",
+		"hardcover-token",
+		database.SyncConfigData{ActiveProgressOnly: true},
+	))
+
+	handler := NewHandler(fixture.multiUser, logger.Get())
+	routes := http.NewServeMux()
+	routes.HandleFunc("PUT /api/profiles/{id}/config", handler.UpdateProfileConfig)
+
+	// An omitted field preserves the saved value.
+	omittedResponse := httptest.NewRecorder()
+	routes.ServeHTTP(omittedResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"audiobookshelf_url":"http://updated.invalid"}`),
+	))
+	require.Equal(t, http.StatusOK, omittedResponse.Code, omittedResponse.Body.String())
+	profile, err := fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly, "omitted fields preserve the saved value")
+
+	// An explicit false clears the saved value.
+	falseResponse := httptest.NewRecorder()
+	routes.ServeHTTP(falseResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"sync_config":{"active_progress_only":false}}`),
+	))
+	require.Equal(t, http.StatusOK, falseResponse.Code, falseResponse.Body.String())
+	profile, err = fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.ActiveProgressOnly, "an explicit false clears the saved value")
+
+	// A null value is rejected.
+	nullResponse := httptest.NewRecorder()
+	routes.ServeHTTP(nullResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"sync_config":{"active_progress_only":null}}`),
+	))
+	require.Equal(t, http.StatusBadRequest, nullResponse.Code, nullResponse.Body.String())
+	profile, err = fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.False(t, profile.SyncConfig.ActiveProgressOnly, "a rejected null must not change the saved value")
+
+	// Creating a profile carries the setting through to the stored config.
+	payload, err := json.Marshal(CreateProfileRequest{
+		ID:                  "active-progress-created",
+		Name:                "Active progress created",
+		AudiobookshelfURL:   "http://audiobookshelf.invalid",
+		AudiobookshelfToken: "abs-token",
+		HardcoverToken:      "hardcover-token",
+		SyncConfig:          database.SyncConfigData{ActiveProgressOnly: true},
+	})
+	require.NoError(t, err)
+	createResponse := httptest.NewRecorder()
+	handler.CreateProfile(createResponse, httptest.NewRequest(http.MethodPost, "/api/profiles", bytes.NewReader(payload)))
+	require.Equal(t, http.StatusOK, createResponse.Code, createResponse.Body.String())
+	created, err := fixture.multiUser.GetProfile("active-progress-created")
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.True(t, created.SyncConfig.ActiveProgressOnly, "create must carry active_progress_only into the stored config")
+}

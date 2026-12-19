@@ -26,6 +26,9 @@ func newRepositoryWithEncryptionForTest(t *testing.T) *Repository {
 
 func TestMigrateFromSingleUserConfigCarriesAudnexusRegion(t *testing.T) {
 	t.Setenv("SYNC_OWNERSHIP_RECHECK_DAYS", "")
+	t.Setenv("SYNC_COLLECTIONS", "")
+	t.Setenv("SYNC_COLLECTIONS_ONLY", "")
+	t.Setenv("SYNC_COLLECTIONS_NEWEST_FIRST", "")
 	repo := newRepositoryWithEncryptionForTest(t)
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(`
@@ -38,6 +41,7 @@ audiobookshelf:
 hardcover:
   token: "hc-token"
 sync:
+  sync_interval: "2h"
   ownership_recheck_days: 0
 `), 0o600))
 
@@ -51,4 +55,61 @@ sync:
 	require.NotNil(t, profile.SyncConfig.OwnershipRecheckDays)
 	require.Equal(t, 0, *profile.SyncConfig.OwnershipRecheckDays,
 		"an explicit zero must survive single-user profile migration")
+	require.Empty(t, profile.SyncConfig.SyncInterval,
+		"the global sync interval must not be copied into the default profile")
+	require.False(t, profile.SyncConfig.SyncCollections, "legacy normal configs must keep collection sync disabled")
+	require.False(t, profile.SyncConfig.CollectionOnly)
+	require.False(t, profile.SyncConfig.CollectionNewestFirst)
+}
+
+func TestMigrateFromSingleUserConfigInfersCollectionEnablementForOnlyMode(t *testing.T) {
+	t.Setenv("SYNC_COLLECTIONS", "")
+	t.Setenv("SYNC_COLLECTIONS_ONLY", "")
+	t.Setenv("SYNC_COLLECTIONS_NEWEST_FIRST", "")
+	repo := newRepositoryWithEncryptionForTest(t)
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+server:
+  enable_web_ui: true
+audiobookshelf:
+  url: "http://audiobookshelf.invalid"
+  token: "abs-token"
+hardcover:
+  token: "hc-token"
+sync:
+  collections:
+    enabled: false
+    only: true
+`), 0o600))
+
+	require.NoError(t, NewMigrationManager(repo, logger.Get()).MigrateFromSingleUserConfig(configPath))
+	profile, err := repo.GetProfile("default")
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.SyncCollections)
+	require.True(t, profile.SyncConfig.CollectionOnly)
+}
+
+func TestMigrateFromSingleUserConfigCarriesActiveProgressOnly(t *testing.T) {
+	t.Setenv("SYNC_ACTIVE_PROGRESS_ONLY", "")
+	repo := newRepositoryWithEncryptionForTest(t)
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+server:
+  enable_web_ui: true
+audiobookshelf:
+  url: "http://audiobookshelf.invalid"
+  token: "abs-token"
+hardcover:
+  token: "hc-token"
+sync:
+  active_progress_only: true
+`), 0o600))
+
+	require.NoError(t, NewMigrationManager(repo, logger.Get()).MigrateFromSingleUserConfig(configPath))
+	profile, err := repo.GetProfile("default")
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.True(t, profile.SyncConfig.ActiveProgressOnly,
+		"the legacy active_progress_only setting must be carried into the default profile")
 }

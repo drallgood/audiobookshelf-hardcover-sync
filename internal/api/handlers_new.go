@@ -450,6 +450,7 @@ func (h *Handler) UpdateProfileConfig(w http.ResponseWriter, r *http.Request) {
 			req.SyncConfig.Incremental || // Explicitly set to true
 			req.SyncConfig.SyncWantToRead || // Explicitly set to true
 			req.SyncConfig.SyncOwned || // Explicitly set to true
+			req.SyncConfig.ActiveProgressOnly || // Explicitly set to true
 			req.SyncConfig.IncludeEbooks || // Explicitly set to true
 			req.SyncConfig.DryRun // Explicitly set to true
 

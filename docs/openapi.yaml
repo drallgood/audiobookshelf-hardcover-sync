@@ -244,6 +244,11 @@ components:
                 type: string
         sync_interval:
           type: string
+          deprecated: true
+          description: >
+            Ignored by the scheduler. The API still accepts, stores, and returns
+            client-supplied values for backward compatibility during deprecation.
+            Configure the global sync.sync_interval instead.
         minimum_progress:
           type: number
         sync_want_to_read:
@@ -252,6 +257,17 @@ components:
           type: boolean
         sync_owned:
           type: boolean
+        active_progress_only:
+          type: boolean
+          description: >-
+            Sync reading progress only from recent listening sessions. Finished,
+            unread, and stale items are reconciled for ownership without
+            creating or changing reads. Ownership marking is independent. The
+            YAML or environment value seeds the single-user profile during
+            migration; existing profiles use their stored value. An explicit
+            `false` disables it; omission from a partial update preserves the
+            saved value.
+          example: false
         include_ebooks:
           type: boolean
         dry_run:
@@ -265,6 +281,42 @@ components:
         audnexus_region:
           type: string
           description: Region preference stored for the profile. Values are trimmed and lowercased. `us`, `ca`, `uk`, `au`, `de`, `fr`, `es`, `in`, `it`, and `jp` are supported for Audnexus draft discovery. Unsupported non-empty values warn and normalize to `us`. An explicit empty string clears the saved preference; omitting this field preserves it.
+        sync_collections:
+          type: boolean
+          description: Enable mirroring Hardcover lists into Audiobookshelf collections (default: false).
+        collection_only:
+          type: boolean
+          description: Bypass progress sync and run only collection sync. Requires sync_collections.
+        collection_newest_first:
+          type: boolean
+          description: Order matched Want to Read books by newest Hardcover addition first (default false). Custom lists use their saved Hardcover positions.
+        list_sources:
+          type: array
+          description: Owned Hardcover lists to mirror using their saved order. An explicit empty array clears the sources.
+          items:
+            type: object
+            required: [list_id, library_name, collection_name]
+            properties:
+              list_id: {type: integer, minimum: 1}
+              library_name: {type: string}
+              collection_name: {type: string}
+        collection_targets:
+          type: array
+          items:
+            type: object
+            properties:
+              library_name:
+                type: string
+              collection_name:
+                type: string
+          description: Library/collection name pairs to mirror.
+        collection_aliases:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          description: Maps Hardcover book ID to source/target ASIN pairs for verified alias matching.
     
     ProfileWithConfig:
       allOf:
@@ -1083,6 +1135,65 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BookOutcomeRecord'
+        collection_results:
+          type: array
+          items:
+            $ref: '#/components/schemas/CollectionTargetResult'
+          description: Per-target collection mirror results when collection sync is enabled.
+        collection_error:
+          type: string
+          description: Collection-level error when collection sync failed.
+        collection_only:
+          type: boolean
+          description: True when the run performed only collection sync, bypassing progress.
+
+    CollectionTargetResult:
+      type: object
+      required: [target_key, library_id, collection_id, added, removed, held, unmatched, dry_run]
+      properties:
+        target_key:
+          type: string
+          description: Library/collection name pair identifying the target.
+        library_id: {type: string}
+        collection_id: {type: string}
+        added:
+          type: array
+          items: {type: string}
+          description: ABS item IDs added to the collection.
+        removed:
+          type: array
+          items: {type: string}
+          description: ABS item IDs removed from the collection.
+        ordered_ids:
+          type: array
+          items: {type: string}
+          description: Full member order for a planned or applied order change. Omitted when no reorder is needed.
+        held:
+          type: integer
+          description: Unbound members held for review.
+        unmatched:
+          type: integer
+          description: Wanted books with no eligible item.
+        ambiguous:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmbiguousEntry'
+          description: Ambiguous or unresolved entries for review.
+        dry_run: {type: boolean}
+        error:
+          type: string
+          description: Target-level error when this target failed.
+
+    AmbiguousEntry:
+      type: object
+      required: [hardcover_book_id, hardcover_title, abs_item_ids, reason]
+      properties:
+        hardcover_book_id: {type: string}
+        hardcover_title: {type: string}
+        abs_item_ids:
+          type: array
+          items: {type: string}
+        reason: {type: string}
 
 security:
   - BearerAuth: []
@@ -1287,8 +1398,9 @@ paths:
                 `false` updates the boolean to false. Updating only
                 `sync_config.audnexus_region` preserves `sync_config.dry_run`.
                 Sending `null` for `incremental`, `sync_want_to_read`,
-                `process_unread_books`, `sync_owned`, `include_ebooks`,
-                `dry_run`, or `audnexus_region` is rejected with HTTP 400.
+                `process_unread_books`, `sync_owned`, `active_progress_only`,
+                `include_ebooks`, `dry_run`, or `audnexus_region` is rejected
+                with HTTP 400.
               properties:
                 audiobookshelf_url:
                   type: string

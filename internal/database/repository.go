@@ -877,6 +877,9 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 		if syncConfig.syncOwnedSet || syncConfig.SyncOwned {
 			finalSyncConfig.SyncOwned = syncConfig.SyncOwned
 		}
+		if syncConfig.activeProgressOnlySet || syncConfig.ActiveProgressOnly {
+			finalSyncConfig.ActiveProgressOnly = syncConfig.ActiveProgressOnly
+		}
 		if syncConfig.includeEbooksSet || syncConfig.IncludeEbooks {
 			finalSyncConfig.IncludeEbooks = syncConfig.IncludeEbooks
 		}
@@ -900,6 +903,24 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 		}
 		if len(syncConfig.Libraries.Exclude) > 0 {
 			finalSyncConfig.Libraries.Exclude = syncConfig.Libraries.Exclude
+		}
+		if syncConfig.syncCollectionsSet || syncConfig.SyncCollections {
+			finalSyncConfig.SyncCollections = syncConfig.SyncCollections
+		}
+		if syncConfig.collectionOnlySet || syncConfig.CollectionOnly {
+			finalSyncConfig.CollectionOnly = syncConfig.CollectionOnly
+		}
+		if syncConfig.collectionNewestFirstSet || syncConfig.CollectionNewestFirst {
+			finalSyncConfig.CollectionNewestFirst = syncConfig.CollectionNewestFirst
+		}
+		if syncConfig.collectionTargetsSet {
+			finalSyncConfig.CollectionTargets = syncConfig.CollectionTargets
+		}
+		if syncConfig.listSourcesSet {
+			finalSyncConfig.ListSources = syncConfig.ListSources
+		}
+		if syncConfig.collectionAliasesSet {
+			finalSyncConfig.CollectionAliases = syncConfig.CollectionAliases
 		}
 	}
 

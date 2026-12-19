@@ -59,6 +59,8 @@ type AudiobookshelfBook struct {
 	LibraryID string `json:"libraryId"`
 	Path      string `json:"path"`
 	MediaType string `json:"mediaType"`
+	IsMissing bool   `json:"isMissing"`
+	IsInvalid bool   `json:"isInvalid"`
 	Media     struct {
 		ID        string                       `json:"id"`
 		Metadata  AudiobookshelfMetadataStruct `json:"metadata"`

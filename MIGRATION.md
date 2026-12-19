@@ -37,6 +37,33 @@ If you previously used environment variables for configuration, you will need to
 
 ## Breaking Changes
 
+### Headless mode removed; the web UI is mandatory
+
+The web UI is now always enabled and is the only operating mode. There is no
+headless or single-user mode:
+
+- The `server.enable_web_ui` config key and `ENABLE_WEB_UI` environment variable
+  were removed and are ignored if present. The server always binds
+  `server.port` (default `8080`) on all interfaces.
+- Startup requires only `audiobookshelf.url` (`AUDIOBOOKSHELF_URL`).
+  `audiobookshelf.token` and `hardcover.token` are optional and are only used to
+  seed the default profile on first start; configure tokens per profile in the
+  web UI afterwards.
+- The `--once` flag was removed. Invoking it fails with
+  `flag provided but not defined: -once`. Anyone who ran `--once` from cron or a
+  systemd timer must instead run the service and let the periodic scheduler (or
+  a web UI/API-triggered sync) do the work. A profile is required: an existing
+  `config.yaml` is migrated into a default profile on first start, while
+  environment-only setups must create a profile in the web UI.
+- The removed `sync.single_user_mode` and `sync.single_user_username` settings
+  had no behavioral effect and can be deleted from `config.yaml`.
+
+Because the web UI is now reachable on deployments that previously ran headless,
+and authentication is disabled by default, enable `authentication.enabled` or
+restrict network access (for example, keep the port on a private network or put
+the service behind a reverse proxy) before exposing it. A startup warning is
+logged while authentication is disabled.
+
 ### Audiobookshelf URL trust
 
 Configure Audiobookshelf URLs as absolute `http://` or `https://` URLs. In
@@ -129,7 +156,7 @@ have an administrator remove the old profile to prevent duplicate syncs.
 - **`paths.mismatch_output_dir`**: Directory to store mismatch files (default: "./mismatches")
 - **`rate_limit`**: Configuration section for rate limiting
 
-Note: The Hardcover client now uses a unified configuration builder in both single-user and multi-user modes. It honors `hardcover.base_url` (defaulting to the official endpoint) and all `rate_limit.*` settings.
+Note: The Hardcover client now uses a unified configuration builder. It honors `hardcover.base_url` (defaulting to the official endpoint) and all `rate_limit.*` settings.
 
 ### Audnex Region Preferences
 

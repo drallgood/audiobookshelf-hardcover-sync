@@ -2,7 +2,7 @@
 server:
   port: "8080"
   shutdown_timeout: "10s"  # Graceful shutdown timeout
-  enable_web_ui: false  # Enable web UI for multi-user mode (default: false)
+  # The web UI is always enabled; there is no enable_web_ui option.
 
 # Rate limiting configuration
 rate_limit:
@@ -68,6 +68,12 @@ sync:
   
   # Mark synced books as owned in Hardcover
   sync_owned: true
+  # Sync reading progress only from recent listening sessions. Finished, unread,
+  # and stale items are reconciled for ownership without creating or changing
+  # reads. Ownership marking is unaffected. The environment value
+  # SYNC_ACTIVE_PROGRESS_ONLY and this YAML value seed the single-user profile
+  # during migration; existing profiles use their stored setting.
+  active_progress_only: false
   # Days to reuse ownership confirmations (default: 30). Set 0 to check every
   # time ownership is processed. Environment: SYNC_OWNERSHIP_RECHECK_DAYS.
   ownership_recheck_days: 30
@@ -95,6 +101,22 @@ sync:
     include: []
     # Exclude these libraries (empty = none)
     exclude: []
+
+  # Mirror Hardcover lists to Audiobookshelf manual collections
+  collections:
+    # Enable collection sync (default: false)
+    enabled: false
+    # Bypass progress sync and run only collection sync
+    only: false
+    # Sort matched Want to Read books by most recent Hardcover addition
+    newest_first: false
+    # Want to Read targets, each with library_name and collection_name
+    targets: []
+    # Custom lists, each with list_id, library_name, and collection_name
+    # These follow the order saved in Hardcover.
+    list_sources: []
+    # Verified ASIN aliases: Hardcover book ID → [source ASIN, target ASIN]
+    aliases: {}
 
 # Application settings (deprecated - use 'sync' section above)
 app:

@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v5.0.0] - 2026-12-19
+
+### Added
+
+- **Hardcover collection mirror**: Optionally sync Hardcover Want to Read and manual lists into Audiobookshelf collections. The mirror matches audiobooks already in the library and can run without updating reading progress.
+- **Active-progress-only sync**: The new per-profile `sync.active_progress_only` setting (`SYNC_ACTIVE_PROGRESS_ONLY`, web UI "Only sync active reading progress") writes reading progress only from recent listening sessions. Finished, unread, and stale items are reconciled for ownership without creating or changing reads. Ownership marking is independent of this setting. Defaults to `false`, so existing behavior is unchanged.
+
+### Fixed
+
+- **Audiobookshelf listening-session decoding**: decode the paginated `/api/me/listening-sessions` envelope into typed session records and preserve session timestamps. This adds the client API for the session-based progress follow-up; production callers are unchanged for now.
+
+### Security
+
+- Build the container with Go 1.27 to address CVE-2026-97050 in the Go standard library.
+- **The web UI is now always reachable**: since the server always runs and authentication is disabled by default, deployments that previously ran headless now expose the profile API/UI on `server.port`. A startup warning is logged while authentication is disabled; enable `authentication.enabled` or restrict network access before exposing the port. See the migration guide.
+
+### Changed
+
+- **Faster ASIN lookups**: The ASIN and Audible-mapping lookups now query the `editions` and `book_mappings` tables directly instead of filtering `books` through nested `editions` relationships, removing the slow nested `_or` queries Hardcover flagged in its GraphQL performance analysis. Matching behavior and results are unchanged.
+
+- **The web UI is always enabled**: headless/single-user mode is removed. The `server.enable_web_ui` config key and `ENABLE_WEB_UI` environment variable are gone (ignored if present), and startup now requires only `AUDIOBOOKSHELF_URL` — Audiobookshelf and Hardcover tokens are configured per profile in the web UI, or carried in from `config.yaml` by the automatic migration. `--server-only` still runs the web UI without the periodic sync scheduler.
+
+- **Dependency updates**: Bumped `github.com/coreos/go-oidc/v3` to v3.22.0 (which also moves the indirect `github.com/go-jose/go-jose/v4` to v4.1.8), `golang.org/x/crypto` to v0.61.0, `modernc.org/sqlite` to v1.64.0, and the indirect `golang.org/x/sys` to v0.51.0 and `golang.org/x/text` to v0.45.0.
+
+### Deprecated
+
+- The per-profile `sync_interval` API field is deprecated and intended for removal in a future release. The web UI no longer shows it, and automatic syncs use only the global `sync.sync_interval` setting. For backward compatibility during deprecation, the API still accepts, stores, and returns client-supplied profile values. (#214)
+
+### Removed
+
+- **`--once` and the single-user config sync path**: the `--once` flag and its config-file-driven one-time sync were removed together with headless mode; invoking `--once` now fails with `flag provided but not defined: -once`. Run the service (or `--server-only`) and trigger syncs from the UI or API. An existing `config.yaml` becomes a default profile on first start, while environment-only setups must create a profile in the web UI.
+- **Dead single-user settings**: removed `sync.single_user_mode` / `SYNC_SINGLE_USER_MODE` and `sync.single_user_username` / `SYNC_SINGLE_USER_USERNAME`, which were loaded but never read. (#206)
+
 ## [v4.1.0] - 2026-12-05
 
 ### Security

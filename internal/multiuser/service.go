@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/audiobookshelf"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/collection"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/config"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/database"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/logger"
@@ -446,6 +447,39 @@ func (s *MultiUserService) UpdateProfileConfig(profileID, audiobookshelfURL, aud
 	return nil
 }
 
+// collectionProfileActive reports whether a profile still manages collections.
+// Missing profiles are inactive so their stale claims can be replaced; lookup
+// failures fail closed.
+func (s *MultiUserService) collectionProfileActive(profileID string) bool {
+	if s.repository == nil {
+		return true
+	}
+	profile, metadataErr := s.repository.GetProfileMetadata(profileID)
+	if metadataErr != nil {
+		return true
+	}
+	if profile == nil {
+		return false
+	}
+	cfg, err := s.repository.GetProfileSyncConfig(profileID)
+	if err != nil {
+		return true
+	}
+	if !cfg.SyncCollections && !cfg.CollectionOnly {
+		return false
+	}
+	return len(cfg.CollectionTargets) > 0 || len(cfg.ListSources) > 0
+}
+
+func (s *MultiUserService) releaseCollectionClaims(profileID string) {
+	if s.globalConfig == nil || s.globalConfig.Paths.DataDir == "" {
+		return
+	}
+	if err := collection.ReleaseClaims(s.globalConfig.Paths.DataDir, profileID); err != nil && s.logger != nil {
+		s.logger.Warn("Failed to release collection claims", map[string]interface{}{"profileID": profileID, "error": err.Error()})
+	}
+}
+
 // ProfileAudnexusRegion returns the Audnex region preference that sync, edition
 // drafts, and edition creation use for a profile. A profile's own region wins;
 // without one, it falls back to the legacy global
@@ -533,6 +567,7 @@ func (s *MultiUserService) DeleteProfile(profileID string) error {
 	delete(s.deletingProfiles, profileID)
 	s.deletedProfiles[profileID] = struct{}{}
 	s.admissionMutex.Unlock()
+	s.releaseCollectionClaims(profileID)
 	return nil
 }
 
@@ -1429,8 +1464,21 @@ func (s *MultiUserService) performSync(ctx context.Context, profileID string, pr
 		return s.persistActiveSnapshot(profileID, generation, snapshot)
 	})
 
+	// Wire collection service if enabled
+	if config.Sync.Collections.Enabled {
+		collSvc := collection.NewService(absClient, hcClient, config, collection.Options{
+			ProfileID:     profileID,
+			ProfileActive: s.collectionProfileActive,
+		}, s.logger)
+		syncService.SetCollectionService(collSvc)
+	}
+
 	// Run the sync
-	err = syncService.Sync(ctx)
+	if config.Sync.Collections.Only {
+		err = syncService.SyncCollections(ctx)
+	} else {
+		err = syncService.Sync(ctx)
+	}
 
 	snapshot := s.normalizeRunSnapshot(profileID, generation, syncService.GetSnapshot())
 
@@ -1769,24 +1817,6 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	// Apply sync config from profile
 	syncConfig := profileConfig.SyncConfig
 
-	// Always apply the sync config from the profile
-	// The config in the profile should already have the correct values (either defaults or explicitly set)
-
-	// Parse sync interval if provided
-	if syncConfig.SyncInterval != "" {
-		duration, err := time.ParseDuration(syncConfig.SyncInterval)
-		if err != nil {
-			s.logger.Warn("Invalid sync interval, using default", map[string]interface{}{
-				"profileID": profileConfig.Profile.ID,
-				"interval":  syncConfig.SyncInterval,
-				"error":     err,
-			})
-			duration = 1 * time.Hour // Default to 1 hour if invalid
-		}
-		config.Sync.SyncInterval = duration
-	}
-
-	// Apply all sync config values from the profile
 	config.Sync.Incremental = syncConfig.Incremental
 	config.Sync.OwnershipRecheckDays = effectiveProfileOwnershipRecheckDays(syncConfig.OwnershipRecheckDays)
 	// Make state file path profile-specific to avoid conflicts. Keep this
@@ -1800,10 +1830,17 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	config.Sync.SyncWantToRead = syncConfig.SyncWantToRead
 	config.Sync.ProcessUnreadBooks = syncConfig.ProcessUnreadBooks
 	config.Sync.SyncOwned = syncConfig.SyncOwned
+	config.Sync.ActiveProgressOnly = syncConfig.ActiveProgressOnly
 	config.Sync.IncludeEbooks = syncConfig.IncludeEbooks
 	config.Sync.DryRun = syncConfig.DryRun
 	config.Sync.TestBookFilter = syncConfig.TestBookFilter
 	config.Sync.TestBookLimit = syncConfig.TestBookLimit
+	config.Sync.Collections.Enabled = syncConfig.SyncCollections || syncConfig.CollectionOnly
+	config.Sync.Collections.Only = syncConfig.CollectionOnly
+	config.Sync.Collections.NewestFirst = syncConfig.CollectionNewestFirst
+	config.Sync.Collections.Targets = syncConfig.CollectionTargets
+	config.Sync.Collections.ListSources = syncConfig.ListSources
+	config.Sync.Collections.Aliases = syncConfig.CollectionAliases
 	config.Audiobookshelf.AudnexusRegion = s.normalizeProfileAudnexusRegion(profileConfig.Profile.ID, s.ProfileAudnexusRegion(syncConfig))
 
 	// Debug logging to verify the config is being applied correctly
