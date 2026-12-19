@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v5.0.0] - 2026-12-19
 
 ### Added
 
@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Faster ASIN lookups**: The ASIN and Audible-mapping lookups now query the `editions` and `book_mappings` tables directly instead of filtering `books` through nested `editions` relationships, removing the slow nested `_or` queries Hardcover flagged in its GraphQL performance analysis. Matching behavior and results are unchanged.
 
 - **The web UI is always enabled**: headless/single-user mode is removed. The `server.enable_web_ui` config key and `ENABLE_WEB_UI` environment variable are gone (ignored if present), and startup now requires only `AUDIOBOOKSHELF_URL` — Audiobookshelf and Hardcover tokens are configured per profile in the web UI, or carried in from `config.yaml` by the automatic migration. `--server-only` still runs the web UI without the periodic sync scheduler.
+
+- **Dependency updates**: Bumped `github.com/coreos/go-oidc/v3` to v3.22.0 (which also moves the indirect `github.com/go-jose/go-jose/v4` to v4.1.8), `golang.org/x/crypto` to v0.61.0, `modernc.org/sqlite` to v1.64.0, and the indirect `golang.org/x/sys` to v0.51.0 and `golang.org/x/text` to v0.45.0.
 
 ### Deprecated
 
