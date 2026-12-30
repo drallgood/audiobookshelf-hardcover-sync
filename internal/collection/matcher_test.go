@@ -204,3 +204,38 @@ func TestMatchRowTitleAuthorFallbackWithoutIdentifiers(t *testing.T) {
 		t.Fatalf("identifier-free edition matched %q, want item-title", itemID)
 	}
 }
+
+func TestMatchRowWithholdsPrintEditionWithoutIdentifiers(t *testing.T) {
+	idx := NewCatalogIndex([]models.AudiobookshelfBook{
+		matchTestItem("item-local", "", ""),
+	})
+
+	// The selected edition names a non-audiobook format, so the explicit format
+	// choice withholds the row even though title and author would resolve.
+	row := matchTestRow(1, &hardcover.UserBookEdition{ReadingFormatID: 1})
+
+	itemID, reason := idx.MatchRow(row, nil)
+	if itemID != "" {
+		t.Fatalf("print edition without identifiers resolved to %q, want withheld", itemID)
+	}
+	if reason != reasonPrintEdition {
+		t.Fatalf("print edition reason = %q, want %q", reason, reasonPrintEdition)
+	}
+}
+
+func TestMatchRowFallsBackForUnspecifiedFormat(t *testing.T) {
+	idx := NewCatalogIndex([]models.AudiobookshelfBook{
+		matchTestItem("item-title", "", ""),
+	})
+
+	// No format information is present, so the row falls back to title/author.
+	row := matchTestRow(1, &hardcover.UserBookEdition{ReadingFormatID: 0})
+
+	itemID, reason := idx.MatchRow(row, nil)
+	if reason != "" {
+		t.Fatalf("unspecified format unexpected reason %q", reason)
+	}
+	if itemID != "item-title" {
+		t.Fatalf("unspecified format matched %q, want item-title", itemID)
+	}
+}

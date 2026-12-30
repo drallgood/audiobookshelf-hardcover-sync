@@ -78,11 +78,24 @@ func (idx *CatalogIndex) MatchRow(row hardcover.UserBookRow, aliases map[string]
 		if isAudiobookFormat(row.Edition.ReadingFormatID) {
 			return idx.matchAudiobook(row, aliases)
 		}
-		if normalizeIdentifier(row.Edition.ASIN) != "" || normalizeIdentifier(row.Edition.ISBN10) != "" || normalizeIdentifier(row.Edition.ISBN13) != "" || len(row.Edition.BookMappings) > 0 {
+		// A selected edition that names a non-audiobook format is a deliberate
+		// format choice, so withhold the row rather than matching an audiobook
+		// from its title and author. An edition with no format information at
+		// all still falls back below.
+		if row.Edition.ReadingFormatID != 0 || editionHasIdentifiers(row.Edition) {
 			return "", reasonPrintEdition
 		}
 	}
 	return matchTitleAuthorResult(idx, row)
+}
+
+// editionHasIdentifiers reports whether an edition names any recording or book
+// identifier.
+func editionHasIdentifiers(edition *hardcover.UserBookEdition) bool {
+	return normalizeIdentifier(edition.ASIN) != "" ||
+		normalizeIdentifier(edition.ISBN10) != "" ||
+		normalizeIdentifier(edition.ISBN13) != "" ||
+		len(edition.BookMappings) > 0
 }
 
 // MatchUnselectedListRow matches a custom list row that has no explicitly
