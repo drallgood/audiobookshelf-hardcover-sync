@@ -7,7 +7,19 @@ import (
 	"unicode"
 
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/api/hardcover"
+	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/isbn"
 	"github.com/drallgood/audiobookshelf-hardcover-sync/internal/models"
+)
+
+// Reasons reported in UnmatchedEntry.Reason describe why a source row could not
+// be matched to a playable local item.
+const (
+	reasonPrintEdition        = "selected edition is not an audiobook format"
+	reasonNoLocalRecording    = "selected audiobook edition identifiers are not in the library"
+	reasonIdentifierAmbiguous = "an edition identifier matches more than one library item"
+	reasonIdentifierConflict  = "edition identifiers resolve to different library items"
+	reasonNoMatch             = "no matching audiobook found in the library"
+	reasonNoTitleAuthorMatch  = "no audiobook matches the title and author"
 )
 
 // CatalogIndex maps normalized identifiers to ABS item IDs for matching.
@@ -59,17 +71,18 @@ func NewCatalogIndex(items []models.AudiobookshelfBook) *CatalogIndex {
 }
 
 // MatchRow matches one Hardcover user_books row to an ABS item.
-// Returns the matched item ID, or empty string if unresolved/ambiguous.
-func (idx *CatalogIndex) MatchRow(row hardcover.UserBookRow, aliases map[string][]string) (string, bool) {
+// The returned reason is empty on a match; otherwise it explains why the row
+// could not be resolved. An empty item ID with a reason is unresolved.
+func (idx *CatalogIndex) MatchRow(row hardcover.UserBookRow, aliases map[string][]string) (string, string) {
 	if row.Edition != nil {
 		if isAudiobookFormat(row.Edition.ReadingFormatID) {
 			return idx.matchAudiobook(row, aliases)
 		}
 		if normalizeIdentifier(row.Edition.ASIN) != "" || normalizeIdentifier(row.Edition.ISBN10) != "" || normalizeIdentifier(row.Edition.ISBN13) != "" || len(row.Edition.BookMappings) > 0 {
-			return "", false
+			return "", reasonPrintEdition
 		}
 	}
-	return idx.matchTitleAuthor(row)
+	return matchTitleAuthorResult(idx, row)
 }
 
 // MatchUnselectedListRow matches a custom list row that has no explicitly
@@ -78,8 +91,9 @@ func (idx *CatalogIndex) MatchRow(row hardcover.UserBookRow, aliases map[string]
 // audiobook. A capped work-edition list is never treated as exhaustive. When
 // exact identifiers name competing local recordings, they are returned so the
 // caller can withhold the match and report the ambiguity; title/author is used
-// only when no exact candidate exists.
-func (idx *CatalogIndex) MatchUnselectedListRow(row hardcover.UserBookRow, evidence listEditionEvidence, aliases map[string][]string) (string, []string) {
+// only when no exact candidate exists. The final string is a reason when the
+// row could not be resolved without ambiguity.
+func (idx *CatalogIndex) MatchUnselectedListRow(row hardcover.UserBookRow, evidence listEditionEvidence, aliases map[string][]string) (string, []string, string) {
 	exact := make(map[string]bool)
 	idx.addExactEditionMatches(exact, row.BookID, evidence.ownerEdition, aliases)
 	if !evidence.workEditionsCapped {
@@ -90,7 +104,7 @@ func (idx *CatalogIndex) MatchUnselectedListRow(row hardcover.UserBookRow, evide
 
 	if len(exact) == 1 {
 		for id := range exact {
-			return id, nil
+			return id, nil, ""
 		}
 	}
 	if len(exact) > 1 {
@@ -99,14 +113,11 @@ func (idx *CatalogIndex) MatchUnselectedListRow(row hardcover.UserBookRow, evide
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
-		return "", ids
+		return "", ids, ""
 	}
 
-	itemID, ok := idx.matchTitleAuthor(row)
-	if !ok {
-		return "", nil
-	}
-	return itemID, nil
+	itemID, reason := matchTitleAuthorResult(idx, row)
+	return itemID, nil, reason
 }
 
 // addExactEditionMatches adds local audiobook IDs named by an edition's present
@@ -134,14 +145,16 @@ func (idx *CatalogIndex) addExactEditionMatches(matches map[string]bool, bookID 
 			add(idx.ASINKeys[normalizeASIN(pair[1])])
 		}
 	}
-	if isbn10 := normalizeIdentifier(edition.ISBN10); isbn10 != "" {
-		add(idx.ISBNKeys[isbn10])
-		// Local libraries sometimes store the edition's ISBN-10 in the ABS ASIN
-		// field. Only this custom-list fallback bridges that field.
-		add(idx.ASINKeys[isbn10])
+	for _, raw := range []string{edition.ISBN10, edition.ISBN13} {
+		if normalizeIdentifier(raw) == "" {
+			continue
+		}
+		add(idx.isbnCandidates(raw))
 	}
-	if isbn13 := normalizeIdentifier(edition.ISBN13); isbn13 != "" {
-		add(idx.ISBNKeys[isbn13])
+	// Local libraries sometimes store the edition's ISBN-10 in the ABS ASIN
+	// field. Only this custom-list fallback bridges that field.
+	if isbn10 := normalizeIdentifier(edition.ISBN10); isbn10 != "" {
+		add(idx.ASINKeys[isbn10])
 	}
 	for _, mapping := range edition.BookMappings {
 		platform := strings.ToLower(strings.TrimSpace(mapping.Platform.Name))
@@ -154,42 +167,56 @@ func (idx *CatalogIndex) addExactEditionMatches(matches map[string]bool, bookID 
 	}
 }
 
-func (idx *CatalogIndex) matchAudiobook(row hardcover.UserBookRow, aliases map[string][]string) (string, bool) {
+// matchAudiobook matches a row whose explicitly selected edition is an
+// audiobook. A recording identifier that has no local candidate is ignored
+// because the local catalogue may store a different form or omit it entirely;
+// identifiers that do resolve must agree, and a disagreement or an identifier
+// that names several recordings withholds the row. When none of the edition's
+// identifiers resolve locally the row is withheld rather than guessed from
+// title and author, because the user selected a specific recording. An edition
+// with no identifiers at all still falls back to title and author.
+func (idx *CatalogIndex) matchAudiobook(row hardcover.UserBookRow, aliases map[string][]string) (string, string) {
 	ed := row.Edition
 	var resolved string
-	hasIdentifier := false
-	matchIdentifier := func(candidates []string) bool {
+	present := false
+	resolvedIdentifier := false
+	reason := ""
+
+	consider := func(candidates []string) bool {
+		candidates = uniqueIDs(candidates)
 		if len(candidates) == 0 {
-			return false
+			return true
 		}
-		hasIdentifier = true
-		if len(candidates) != 1 {
+		resolvedIdentifier = true
+		switch {
+		case len(candidates) > 1:
+			reason = reasonIdentifierAmbiguous
 			return false
-		}
-		if resolved != "" && resolved != candidates[0] {
+		case resolved != "" && resolved != candidates[0]:
+			reason = reasonIdentifierConflict
 			return false
 		}
 		resolved = candidates[0]
 		return true
 	}
-	lookup := func(index map[string][]string, key string) []string {
-		return append([]string(nil), index[key]...)
-	}
 
 	if asin := normalizeASIN(ed.ASIN); asin != "" {
-		candidates := lookup(idx.ASINKeys, asin)
+		present = true
+		candidates := append([]string(nil), idx.ASINKeys[asin]...)
 		if pair, ok := aliases[rowBookIDString(row.BookID)]; ok && len(pair) == 2 && normalizeASIN(pair[0]) == asin {
 			candidates = append(candidates, idx.ASINKeys[normalizeASIN(pair[1])]...)
 		}
-		if !matchIdentifier(uniqueIDs(candidates)) {
-			return "", false
+		if !consider(candidates) {
+			return "", reason
 		}
 	}
-	for _, isbn := range []string{ed.ISBN10, ed.ISBN13} {
-		if key := normalizeIdentifier(isbn); key != "" {
-			if !matchIdentifier(uniqueIDs(lookup(idx.ISBNKeys, key))) {
-				return "", false
-			}
+	for _, raw := range []string{ed.ISBN10, ed.ISBN13} {
+		if normalizeIdentifier(raw) == "" {
+			continue
+		}
+		present = true
+		if !consider(idx.isbnCandidates(raw)) {
+			return "", reason
 		}
 	}
 	for _, mapping := range ed.BookMappings {
@@ -198,16 +225,53 @@ func (idx *CatalogIndex) matchAudiobook(row hardcover.UserBookRow, aliases map[s
 			continue
 		}
 		if extID := normalizeASIN(mapping.ExternalID); extID != "" {
-			if !matchIdentifier(uniqueIDs(lookup(idx.ASINKeys, extID))) {
-				return "", false
+			present = true
+			if !consider(idx.ASINKeys[extID]) {
+				return "", reason
 			}
 		}
 	}
 
-	if !hasIdentifier {
-		return idx.matchTitleAuthor(row)
+	if resolvedIdentifier {
+		return resolved, ""
 	}
-	return resolved, resolved != ""
+	if present {
+		return "", reasonNoLocalRecording
+	}
+	return matchTitleAuthorResult(idx, row)
+}
+
+// isbnCandidates resolves a raw ISBN to local item IDs. It prefers the form the
+// edition states and falls back to the derived ISBN-10/13 counterpart only when
+// the stated form has no local candidate, so a library that stores the other
+// form still resolves without turning an exact match into an ambiguity.
+func (idx *CatalogIndex) isbnCandidates(raw string) []string {
+	if normalized := normalizeIdentifier(raw); normalized != "" {
+		if candidates := idx.ISBNKeys[normalized]; len(candidates) > 0 {
+			return candidates
+		}
+	}
+	if parsed, ok := isbn.Parse(raw); ok {
+		for _, form := range []string{parsed.ISBN10(), parsed.ISBN13()} {
+			if form == "" {
+				continue
+			}
+			if candidates := idx.ISBNKeys[strings.ToLower(form)]; len(candidates) > 0 {
+				return candidates
+			}
+		}
+	}
+	return nil
+}
+
+// matchTitleAuthorResult adapts matchTitleAuthor to the reason-returning
+// contract shared by the explicit and unselected match paths.
+func matchTitleAuthorResult(idx *CatalogIndex, row hardcover.UserBookRow) (string, string) {
+	itemID, ok := idx.matchTitleAuthor(row)
+	if !ok {
+		return "", reasonNoTitleAuthorMatch
+	}
+	return itemID, ""
 }
 
 func uniqueIDs(ids []string) []string {

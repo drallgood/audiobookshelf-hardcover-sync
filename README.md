@@ -340,6 +340,12 @@ that the mirror added and can verify have left the source list.
   Set `sync.collections.only` to mirror collections without updating progress.
   Neither setting changes `sync_want_to_read`, which sends unread books in the
   other direction.
+- Matching uses the selected edition's recording identifiers. An identifier the
+  library does not hold is ignored, and the row resolves through the identifiers
+  that do match; ISBN-10 and ISBN-13 are treated as the same book. When none of
+  the selected edition's identifiers resolve locally, the row is left out
+  instead of guessed from its title. The run report names each unmatched row and
+  the reason it was left out.
 
 In the web UI, choose a mode under **Hardcover collection sync** in the profile
 form. Set the Want to Read targets and add manual lists if needed. If Hardcover

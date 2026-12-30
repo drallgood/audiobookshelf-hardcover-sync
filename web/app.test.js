@@ -3481,3 +3481,22 @@ test('profile create and update submit the selected ownership interval, includin
         global.fetch = previousFetch;
     }
 });
+
+test('collection results name unmatched rows and their reason', () => {
+    const app = createApp();
+    const html = app.renderCollectionResults({
+        collection_results: [{
+            target_key: 'Audiobooks/Want to Read',
+            added: [], removed: [], ordered_ids: [], held: 0,
+            unmatched: 1, dry_run: false,
+            unmatched_entries: [{
+                hardcover_book_id: '88639',
+                hardcover_title: 'The Hunger Games',
+                reason: 'selected audiobook edition identifiers are not in the library'
+            }]
+        }]
+    });
+    const text = visibleText(html);
+    assert.match(text, /The Hunger Games/);
+    assert.match(text, /selected audiobook edition identifiers are not in the library/);
+});
