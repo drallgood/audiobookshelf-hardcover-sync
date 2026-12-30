@@ -258,6 +258,23 @@ func hardcoverTokenFingerprint(token string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
 }
 
+// hardcoverTokenFingerprintForLog returns a short, non-reversible fingerprint of
+// the token value that is actually sent on the wire (leading/trailing whitespace
+// trimmed, as the Hardcover client sends it). It lets a token mismatch be
+// diagnosed from logs, comparing this value to the externally tested token,
+// without ever logging the token itself.
+func hardcoverTokenFingerprintForLog(token string) string {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return ""
+	}
+	fingerprint := hardcoverTokenFingerprint(trimmed)
+	if len(fingerprint) > 12 {
+		return fingerprint[:12]
+	}
+	return fingerprint
+}
+
 func (s *MultiUserService) invalidateEditionCapabilityProfile(profileID string, invalidateRateLimiter bool) {
 	s.hardcoverClientMutex.Lock()
 	for key := range s.editionCapabilityCache {

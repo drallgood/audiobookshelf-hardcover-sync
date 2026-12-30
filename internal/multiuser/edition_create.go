@@ -422,6 +422,13 @@ func (s *MultiUserService) NewHardcoverClientForProfile(profileID, token string)
 	return hardcover.NewClientWithConfig(clientConfig, token, s.logger)
 }
 
+// newProfileHardcoverClient constructs the Hardcover client a sync run uses for
+// a profile. It authenticates with the profile's stored token, never the
+// deployment-wide HARDCOVER_TOKEN/config.yaml value.
+func (s *MultiUserService) newProfileHardcoverClient(profileConfig *database.ProfileWithTokens) *hardcover.Client {
+	return s.NewHardcoverClientForProfile(profileConfig.Profile.ID, profileConfig.HardcoverToken)
+}
+
 func (s *MultiUserService) hardcoverClientConfig() *hardcover.ClientConfig {
 	clientConfig := hardcover.DefaultClientConfig()
 	if s.globalConfig != nil {
