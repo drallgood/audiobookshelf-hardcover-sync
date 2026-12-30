@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Hardcover token diagnostics in sync logs**: at sync start the multi-user service now logs whether a Hardcover token is configured and a short, non-reversible fingerprint of the token actually sent on the wire. This helps identify a stale or mismatched token (for example after a Hardcover token reset) without exposing the secret.
+
 ## [v5.0.0] - 2026-12-19
 
 ### Added

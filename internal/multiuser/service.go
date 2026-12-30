@@ -1425,14 +1425,20 @@ func (s *MultiUserService) performSync(ctx context.Context, profileID string, pr
 	// limiter used by create and capability operations.
 	hcCfg := s.hardcoverClientConfig()
 
+	// Normalize the token once so the presence flag and fingerprint describe the
+	// same value the client sends on the wire (the client trims the token).
+	hardcoverToken := strings.TrimSpace(profileConfig.HardcoverToken)
+
 	s.logger.Debug("Initializing Hardcover client (multi-user)", map[string]interface{}{
-		"profile_id":     profileID,
-		"base_url":       hcCfg.BaseURL,
-		"rate_limit":     hcCfg.RateLimit.String(),
-		"max_concurrent": hcCfg.MaxConcurrent,
+		"profile_id":                  profileID,
+		"base_url":                    hcCfg.BaseURL,
+		"rate_limit":                  hcCfg.RateLimit.String(),
+		"max_concurrent":              hcCfg.MaxConcurrent,
+		"has_hardcover_token":         hardcoverToken != "",
+		"hardcover_token_fingerprint": hardcoverTokenFingerprintForLog(hardcoverToken),
 	})
 
-	hcClient := s.NewHardcoverClientForProfile(profileID, profileConfig.HardcoverToken)
+	hcClient := s.newProfileHardcoverClient(profileConfig)
 
 	// Create sync service bound to the accepted run identity. This preserves the
 	// queued run ID/timestamp through service initialization and Sync startup.
