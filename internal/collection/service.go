@@ -477,6 +477,9 @@ func (s *Service) planAndApplySource(
 	candidates := make(map[int][]candidateMatch)
 	itemToBooks := make(map[string]map[int]bool)
 	exactAmbiguities := make(map[int][]string)
+	// unmatchedReasons records why a row could not be resolved for a target's
+	// library so the report can name the row and the reason.
+	unmatchedReasons := make(map[int]map[string]string)
 
 	for _, row := range source.rows {
 		if row.Book == nil {
@@ -488,10 +491,11 @@ func (s *Service) planAndApplySource(
 				continue
 			}
 			var itemID string
+			var unmatchedReason string
 			var matched bool
 			if source.sourceID != "want_to_read" && row.Edition == nil {
 				var ambiguous []string
-				itemID, ambiguous = idx.MatchUnselectedListRow(row, source.listEditionEvidence[row.BookID], aliases)
+				itemID, ambiguous, unmatchedReason = idx.MatchUnselectedListRow(row, source.listEditionEvidence[row.BookID], aliases)
 				if len(ambiguous) > 0 {
 					// Ambiguity is work-scoped across every configured target.
 					// A unique match in another target cannot resolve it.
@@ -500,11 +504,19 @@ func (s *Service) planAndApplySource(
 				}
 				matched = itemID != ""
 			} else {
-				itemID, matched = idx.MatchRow(row, aliases)
+				itemID, unmatchedReason = idx.MatchRow(row, aliases)
+				matched = itemID != ""
 			}
 			if !matched {
 				hints := existingBindingCandidates(identityBindings, row.BookID, target.LibraryID, itemLibrary, row.Edition)
 				if len(hints) != 1 {
+					if unmatchedReason == "" {
+						unmatchedReason = reasonNoMatch
+					}
+					if unmatchedReasons[row.BookID] == nil {
+						unmatchedReasons[row.BookID] = make(map[string]string)
+					}
+					unmatchedReasons[row.BookID][target.LibraryID] = unmatchedReason
 					continue
 				}
 				itemID = hints[0]
@@ -632,6 +644,19 @@ func (s *Service) planAndApplySource(
 			matches := candidates[bookID]
 			if len(matches) == 0 {
 				tr.Unmatched++
+				title := ""
+				if row.Book != nil {
+					title = row.Book.Title
+				}
+				reason := unmatchedReasons[bookID][target.LibraryID]
+				if reason == "" {
+					reason = reasonNoMatch
+				}
+				tr.UnmatchedEntries = append(tr.UnmatchedEntries, UnmatchedEntry{
+					HardcoverBookID: strconv.Itoa(bookID),
+					HardcoverTitle:  title,
+					Reason:          reason,
+				})
 				continue
 			}
 
