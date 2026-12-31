@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Hardcover token diagnostics in sync logs**: at sync start the multi-user service now logs whether a Hardcover token is configured and a short, non-reversible fingerprint of the token actually sent on the wire. This helps identify a stale or mismatched token (for example after a Hardcover token reset) without exposing the secret.
 
+### Changed
+
+- **Configuration documentation**: `README.md`, `config.example.yaml`, and `.env.example` now describe the current configuration model — the web UI is the primary place to configure sync, while `config.yaml` and environment variables only supply deployment-wide settings and seed the default profile on first start. Added instructions for changing the web UI admin password. (#268)
+
 ## [v5.0.0] - 2026-12-19
 
 ### Added
