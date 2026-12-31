@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Hardcover token diagnostics in sync logs**: at sync start the multi-user service now logs whether a Hardcover token is configured and a short, non-reversible fingerprint of the token actually sent on the wire. This helps identify a stale or mismatched token (for example after a Hardcover token reset) without exposing the secret.
 
+### Changed
+
+- **Configuration documentation**: `README.md`, `config.example.yaml`, and `.env.example` now describe the current configuration model — the web UI is the primary place to configure sync, while `config.yaml` and environment variables only supply deployment-wide settings and seed the default profile on first start. Added instructions for changing the web UI admin password. (#268)
+
 ### Fixed
 
 - **Collection sync matching**: a Want to Read or explicit-edition row is no longer rejected when one identifier on its selected Hardcover edition is missing from the library. Recording identifiers with no local match are ignored while the ones that do match must still agree, ISBN-10 and ISBN-13 are treated as the same book, and the collection run report now names each unmatched row with the reason it was left out. (#264)

@@ -9,6 +9,31 @@
 
 Automatically syncs your Audiobookshelf library with Hardcover, including reading progress, book status, and ownership information.
 
+## Configuration
+
+The application always runs the multi-user web UI, and the **web UI is the primary
+place to configure sync**. Per-profile settings — the Audiobookshelf and Hardcover
+tokens, sync options, and collection mirroring — are stored in the database and
+managed from the UI or the REST API. A `config.yaml` file and environment
+variables are still supported, but only for **deployment-wide settings** and for
+**bootstrapping the first profile**:
+
+- **Deployment-wide settings** are read at startup from the environment or
+  `config.yaml`: server port, logging, database, authentication, file paths, rate
+  limiting, the Audiobookshelf network-trust policy, and the global
+  `sync.sync_interval` scheduler.
+- **Bootstrap**: on first start, an existing `config.yaml` that contains
+  `audiobookshelf`/`hardcover` values seeds a "Default Profile". Environment-only
+  setups are not migrated; create a profile in the web UI instead.
+- **Per-profile settings are not re-read after migration**: tokens and sync
+  options in `config.yaml` are used only while the default profile is created.
+  Edit them in the web UI afterward.
+
+At minimum, startup requires `AUDIOBOOKSHELF_URL`, supplied with
+`--audiobookshelf-url`, the `AUDIOBOOKSHELF_URL` environment variable, or
+`audiobookshelf.url` in the config file. See the
+[Configuration Reference](#configuration-reference) for the full list.
+
 ## 🎉 Multi-Profile Sync Support (v3.0.0+)
 
 **audiobookshelf-hardcover-sync** now supports multiple sync profiles with a modern web interface and secure token management!
@@ -554,42 +579,26 @@ The project follows standard Go project layout:
    make deps
    ```
 
-3.### Configuration
+3. Configure startup settings. Only `AUDIOBOOKSHELF_URL` is required to start.
+   Pass it with `--audiobookshelf-url` or the `AUDIOBOOKSHELF_URL` environment
+   variable, or copy the example config file for deployment-wide settings:
 
-Create a `config.yaml` file based on the example:
+   ```bash
+   cp config.example.yaml config.yaml
+   ```
 
-```bash
-cp config.example.yaml config.yaml
-```
+   Use `config.yaml` for deployment-wide settings such as the server port,
+   logging, database, authentication, file paths, and rate limiting. Configure
+   the Audiobookshelf and Hardcover tokens and the sync options per profile in
+   the web UI, not in this file. If `config.yaml` already contains
+   `audiobookshelf`/`hardcover` values on first start, they seed a "Default
+   Profile" once; manage that profile in the web UI afterward. See
+   [Configuration Reference](#configuration-reference) for all options.
 
-Edit the configuration to match your environment. See [Configuration Reference](#configuration-reference) for all available options.
-
-#### Important Configuration Changes
-
-> **Deprecation Notice**: The `app` section in the configuration is now deprecated and will be removed in a future version. Please migrate to the new `sync` section.
-
-**Migrating from old configuration (app.*) to new configuration (sync.*):**
-
-```yaml
-# Old deprecated format (app.*):
-# app:
-#   sync_interval: "1h"
-#   minimum_progress: 0.01
-#   sync_want_to_read: true
-#   sync_owned: false
-#   dry_run: false
-
-# New format (sync.*):
-sync:
-  sync_interval: "1h"
-  minimum_progress: 0.01
-  sync_want_to_read: true
-  sync_owned: false
-  dry_run: false
-  # Other sync settings...
-```
-
-The application will automatically migrate settings from the old `app` section to the new `sync` section and log a warning if any deprecated settings are found.
+   > **Deprecation Notice**: The `app` section in the configuration is
+   > deprecated and will be removed in a future version. Use the `sync` section
+   > instead; the application migrates `app.*` values to `sync.*` and logs a
+   > warning when it finds them.
 
 4. Build and run the application:
    ```sh
@@ -625,13 +634,16 @@ The application will automatically migrate settings from the old `app` section t
        image: ghcr.io/drallgood/audiobookshelf-hardcover-sync:latest
        container_name: abs-hardcover-sync
        restart: unless-stopped
+       ports:
+         - "8080:8080"
        volumes:
-         - ./config:/app/config # For configuration files
-         - ./data:/app/data # For persistent storage and state
-         - ./logs:/app/logs # For log files (optional)
-       # Optional environment variables (config file takes precedence)
+         - ./config:/app/config # Optional: deployment-wide config.yaml
+         - ./data:/app/data     # Persistent storage, database, and sync state
+         - ./logs:/app/logs     # For log files (optional)
+       # Environment variables override the config file. Only the Audiobookshelf
+       # URL is required to start; tokens are configured per profile in the web UI.
        environment:
-         - CONFIG_PATH=/app/config/config.yaml
+         - AUDIOBOOKSHELF_URL=https://your-abs-server.com
          - LOG_LEVEL=info
        healthcheck:
          test: ["CMD", "wget", "--spider", "http://localhost:8080/healthz"]
@@ -641,28 +653,30 @@ The application will automatically migrate settings from the old `app` section t
          start_period: 10s
    ```
 
-3. **Create a config directory and config.yaml file**:
+3. **(Optional) Add deployment-wide settings to config/config.yaml**:
    ```bash
    mkdir -p config && touch config/config.yaml
    ```
-   
-4. **Add your configuration to config.yaml**:
+
    ```yaml
-   audiobookshelf:
-     url: https://your-abs-server.com
-     token: your_abs_token
-
-   hardcover:
-     token: your_hardcover_token
-
-   sync:
-     interval: 10m
-     state_file: /app/data/sync_state.json
+   # Deployment-wide settings only. Audiobookshelf/Hardcover tokens and sync
+   # options are configured per profile in the web UI.
+   server:
+     port: "8080"
 
    logging:
      level: info
-     format: json # or text for improved readability during development
+     format: console # json or console
+
+   sync:
+     sync_interval: 1h
+     state_file: /app/data/sync_state.json
    ```
+
+4. **Add your tokens in the web UI**: open `http://localhost:8080` and create a
+   profile with the Audiobookshelf and Hardcover tokens. On first start, if
+   `config.yaml` exists, a "Default Profile" is created from its effective
+   configuration; otherwise create the first profile in the UI.
 
 5. **Create data directories**:
    ```bash
@@ -788,7 +802,44 @@ export AUTH_DEFAULT_ADMIN_PASSWORD="changeme"
 After enabling authentication:
 1. Access the web UI at `http://localhost:8080`
 2. Login with the default admin credentials
-3. **Important**: Change the default password immediately!
+3. **Important**: Change the default password immediately (see below)
+
+### Changing the admin password
+
+There is no password editor in the web UI yet. The default admin account is
+reconciled from configuration on every startup: set
+`AUTH_DEFAULT_ADMIN_PASSWORD` (or `authentication.default_admin.password` in
+`config.yaml`) to the new value and restart the service. On startup the app
+updates the existing admin user's password hash to match the configured value.
+
+Running the binary directly:
+
+```bash
+export AUTH_DEFAULT_ADMIN_PASSWORD="a-strong-new-password"
+# then restart the service
+```
+
+Docker Compose: the variable must reach the container, and `docker compose
+restart` reuses the existing container environment, so add it to the service and
+recreate the container:
+
+```yaml
+services:
+  audiobookshelf-hardcover-sync:
+    environment:
+      - AUTH_DEFAULT_ADMIN_PASSWORD=a-strong-new-password
+```
+
+```bash
+docker compose up -d   # recreates the container with the new environment
+```
+
+You can also place the value in an `env_file` and run `docker compose up -d`.
+
+If no password is configured, it falls back to `admin`; keep the value set (or
+sourced from a secret) so the login stays consistent across restarts. Changing
+`AUTH_DEFAULT_ADMIN_USERNAME` updates that username's admin account and leaves
+the previous one in place.
 
 ### Authentication Providers
 
@@ -834,9 +885,13 @@ For detailed authentication setup and configuration, see the [Authentication Gui
 
 ### Configuration Reference
 
-#### Configuration File (Recommended)
+#### Configuration File
 
-Version 2.0.0 introduces a YAML configuration file as the primary way to configure the application:
+The web UI is the primary place to configure sync. `config.yaml` is optional and
+holds **deployment-wide settings** plus, on first start only, values that seed
+the default profile.
+
+Deployment-wide settings, applied on every start:
 
 ```yaml
 # Server configuration
@@ -851,53 +906,35 @@ rate_limit:
 
 # Logging configuration
 logging:
-  level: "info"   # debug, info, warn, error, fatal, panic
-  format: "json"  # json or console
+  level: "info"     # debug, info, warn, error, fatal, panic
+  format: "console" # json or console
 
-# Audiobookshelf configuration
+# Audiobookshelf configuration (deployment-wide networking)
 audiobookshelf:
-  url: "https://your-audiobookshelf-instance.com"
-  token: "your-audiobookshelf-token"
-  network_trust: "allow_private"
+  url: "https://your-audiobookshelf-instance.com"  # required at startup
+  network_trust: "allow_private"  # allow_private or public_only
 
 # Hardcover configuration
 hardcover:
   # Base URL for the Hardcover GraphQL API. Defaults to the official endpoint
-  # https://api.hardcover.app/v1/graphql. Override if/when self-hosting is supported.
-  # Can also be set via HARDCOVER_BASE_URL environment variable.
+  # https://api.hardcover.app/v1/graphql. Can also be set via HARDCOVER_BASE_URL.
   base_url: ""
-  token: "your-hardcover-token"
 
-# Sync settings
+# Global scheduler interval and deployment-wide sync behavior
 sync:
   sync_interval: "1h"
-  minimum_progress: 0.01  # Minimum progress threshold (0.0 to 1.0). Audiobooks with positive progress below it skip Hardcover requests; zero-progress books may still match when process_unread_books is enabled for attention or want-to-read handling
-  sync_want_to_read: true  # Sync books with 0% progress as "Want to Read"
-  sync_owned: true        # Mark synced books as owned in Hardcover
-  active_progress_only: false  # Sync progress only from recent listening sessions; ownership is unaffected
-  ownership_recheck_days: 30  # Reuse ownership confirmations for this many days; 0 checks every time ownership is processed
-  include_ebooks: false    # Include ebook-only Audiobookshelf items in sync
-  process_unread_books: false  # Process books with 0% progress for mismatches and want-to-read status
-  preserve_dnf: true      # Preserve books marked as "Did Not Finish" in Hardcover
-  dry_run: false           # Enable dry run mode (no changes will be made)
-  test_book_filter: ""    # Filter books by title for testing
-  test_book_limit: 0       # Limit number of books to process for testing (0 = no limit)
-
-# Application settings (deprecated - use sync section above)
-app:
-  # Deprecated: These settings are moved to the 'sync' section and will be removed in a future version
-  sync_want_to_read: true  # Deprecated: Use sync.sync_want_to_read
-  sync_owned: true        # Deprecated: Use sync.sync_owned
-  dry_run: false          # Deprecated: Use sync.dry_run
+  # Deployment-wide: preserve Hardcover "Did Not Finish" markings. This is not
+  # stored per profile and is not editable in the web UI.
+  preserve_dnf: true
 
 # Database configuration
 database:
   # Database type: sqlite, postgresql, mysql, mariadb
   type: "sqlite"
-  
+
   # SQLite configuration (default)
   path: ""  # Uses default path if empty: ./data/database.db
-  
+
   # Connection pool settings
   connection_pool:
     max_open_conns: 25      # Maximum number of open connections
@@ -907,7 +944,7 @@ database:
 # Authentication Configuration
 authentication:
   enabled: false
-  
+
   # Session configuration
   session:
     secret: ""  # Auto-generated if empty
@@ -916,13 +953,13 @@ authentication:
     secure: false   # Set to true for HTTPS
     http_only: true
     same_site: "Lax"
-  
-  # Default admin user (created if auth is enabled)
+
+  # Default admin user (reconciled on startup if auth is enabled)
   default_admin:
     username: "admin"
     email: "admin@localhost"
-    password: ""  # Set via AUTH_DEFAULT_ADMIN_PASSWORD env var
-  
+    password: ""  # Set via AUTH_DEFAULT_ADMIN_PASSWORD
+
   # Keycloak/OIDC authentication (optional)
   keycloak:
     enabled: false
@@ -933,21 +970,58 @@ authentication:
     scopes: "openid profile email"
     role_claim: "realm_access.roles"
 
-# Sync configuration
-sync:
-  incremental: true
-  state_file: "./data/sync_state.json"
-  min_change_threshold: 60  # seconds
-  libraries:  # Optional library filtering
-    include: ["Audiobooks"]  # Only sync these libraries
-    exclude: ["Podcasts"]    # Exclude these libraries (include takes precedence)
-
 # Paths configuration
 paths:
   data_dir: "./data"      # Base directory for application data
   cache_dir: "./cache"    # Directory for cache files
   mismatch_output_dir: "./mismatches"  # Directory for mismatch reports
 ```
+
+Per-profile settings live in the database and are managed in the web UI. In
+`config.yaml` they share the same `sync:` section as `sync_interval` above; the
+values shown here are read **only while the default profile is created on first
+start**. Change them in the web UI afterward.
+
+```yaml
+audiobookshelf:
+  token: "your-audiobookshelf-token"  # seeds the default profile once
+
+hardcover:
+  token: "your-hardcover-token"       # seeds the default profile once
+
+sync:
+  incremental: true
+  state_file: "./data/sync_state.json"
+  min_change_threshold: 60  # seconds
+  minimum_progress: 0.01    # Audiobooks with positive progress below this skip
+                            # Hardcover requests; zero-progress books may still
+                            # match when process_unread_books is enabled
+  sync_want_to_read: true
+  process_unread_books: true
+  sync_owned: true
+  active_progress_only: false  # Sync progress only from recent listening
+                               # sessions; ownership is unaffected
+  ownership_recheck_days: 30   # Reuse ownership confirmations for this many
+                               # days; 0 checks every time ownership is processed
+  include_ebooks: false
+  dry_run: false
+  test_book_filter: ""
+  test_book_limit: 0
+  libraries:
+    include: []  # Only sync these libraries (empty = all)
+    exclude: []  # Exclude these libraries (empty = none)
+  collections:
+    enabled: false
+    only: false
+    newest_first: false
+    targets: []
+    list_sources: []
+    aliases: {}
+```
+
+> **Deprecation Notice**: The `app` section is deprecated and will be removed in
+> a future version; use the `sync` section instead. The application migrates
+> `app.*` values to `sync.*` and logs a warning when it finds them.
 
 `audiobookshelf.network_trust` is a deployment-wide setting; profile owners
 cannot change it. `allow_private` is the default and permits self-hosted
@@ -971,7 +1045,7 @@ connect directly and do not use `HTTP_PROXY`, `HTTPS_PROXY`, or
 | `ENCRYPTION_KEY` | Base64-encoded 32-byte encryption key | Auto-generated | `base64-encoded-key` |
 | `DATA_DIR` | Directory for database and encryption files | `./data` | `/app/data` |
 | `LOG_LEVEL` | Logging level | `info` | `debug`, `warn`, `error` |
-| `LOG_FORMAT` | Log output format | `json` | `json`, `text` |
+| `LOG_FORMAT` | Log output format | `json` | `json`, `console` |
 | `HARDCOVER_BASE_URL` | Hardcover GraphQL API base URL | `https://api.hardcover.app/v1/graphql` | `https://api.hardcover.app/v1/graphql` |
 | `AUDIOBOOKSHELF_NETWORK_TRUST` | Audiobookshelf destination policy (`allow_private` or `public_only`) | `allow_private` | `public_only` |
 | `RATE_LIMIT_RATE` | Minimum time between Hardcover API requests | unset | `2s` (30 rpm) |
@@ -1040,11 +1114,11 @@ hardcover:
 | `RATE_LIMIT_MAX_CONCURRENT` | Max concurrent requests | `rate_limit.max_concurrent` | e.g. `1` |
 | `SYNC_SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Global scheduler interval |
 | `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy alias |
-| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Global default; set per profile in the web UI |
-| `SYNC_ACTIVE_PROGRESS_ONLY` | Seed active-progress-only for the single-user profile during migration | `sync.active_progress_only` | Existing profiles use their saved profile value; set it in the web UI |
-| `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Global default |
-| `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Global default |
-| `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Global default |
+| `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Seeds the default profile during migration; set per profile in the web UI |
+| `SYNC_ACTIVE_PROGRESS_ONLY` | Seed active-progress-only for the default profile during migration | `sync.active_progress_only` | Existing profiles use their saved profile value; set it in the web UI |
+| `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Seeds the default profile during migration |
+| `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Seeds the default profile during migration |
+| `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Seeds the default profile during migration |
 
 > **💡 Tip**: Set `sync_config.audnexus_region` on each profile for sync, draft, and create lookups. When a profile has no region preference, these fall back to the legacy `audiobookshelf.audnexus_region` setting, which is also carried into the default profile during migration.
 
@@ -1129,25 +1203,29 @@ To find your library names, check your AudioBookShelf web interface or look at t
 
 ## Recent Updates & Migration
 
-### v2.0.0 (Latest)
-- **Major Rewrite**: Complete architectural overhaul for improved stability and maintainability
-- **New**: YAML configuration file support (replaces environment variables)
-- **Enhanced**: GraphQL client for Hardcover API interactions
-- **Improved**: Incremental sync with better state management
-- **New**: Comprehensive logging system with multiple format options
-- **Enhanced**: Edition information now properly handles "Unabridged" and source-specific formats
-- **Added**: Health monitoring and metrics
-- **Fixed**: Multiple issues with book matching and progress tracking
+The service is multi-profile and web-UI-first. The web UI is always enabled and
+is the primary configuration surface: per-profile tokens and sync options live
+in the database, while `config.yaml` and environment variables supply
+deployment-wide settings and seed the default profile on first start.
+
+### v5.0.0
+- **Multi-profile web UI is the only mode**: headless/single-user mode and the
+  `--once` flag were removed; startup requires only `AUDIOBOOKSHELF_URL`.
+- **`config.yaml` is no longer the primary configuration**: it holds
+  deployment-wide settings and, on first start, the values that seed the default
+  profile. Per-profile settings come from the web UI.
+- **New per-profile features**: Hardcover collection mirroring and
+  active-progress-only sync.
 
 See the [CHANGELOG.md](CHANGELOG.md) for complete details and the [MIGRATION.md](MIGRATION.md) guide for upgrading from previous versions.
 
 ### Migration Notes
-- **From v1.x to v2.0.0**: Major breaking changes - refer to [MIGRATION.md](MIGRATION.md)
-  - Configuration now uses YAML files (environment variables still supported but limited)
-  - Several environment variables have been renamed or removed
-  - Docker setup requires volume mapping for persistent configuration
-  - New logging system with configurable formats
-- **Reverse Proxy Users**: Review the new config.yaml path settings
+- **To v5.0.0 and later**: `config.yaml` and environment variables no longer
+  drive per-profile sync settings. An existing `config.yaml` is migrated into a
+  default profile on first start; environment-only setups must create a profile
+  in the web UI. See [MIGRATION.md](MIGRATION.md).
+- **Reverse Proxy Users**: The web UI is always reachable. Secure it with
+  `authentication.enabled` or restrict network access before exposing the port.
 
 ## Command Line Tools
 
@@ -1205,24 +1283,31 @@ The `hardcover-lookup` tool helps you search and verify author, narrator, and pu
 #### Configuration Issues
 If you're experiencing issues with configuration:
 
-1. **Check Configuration File Path**
+1. **Check the startup URL and config path**
    ```sh
-   # Make sure CONFIG_PATH is correctly set
+   # Audiobookshelf URL is required at startup (env, flag, or config file)
+   AUDIOBOOKSHELF_URL=https://your-abs-server.com
+
+   # Optional: point at a deployment-wide config file
    CONFIG_PATH=/app/config/config.yaml
    ```
 
-2. **Enable Debug Mode**
+2. **Remember where settings live**: tokens and sync options are per profile in
+   the web UI, not in `config.yaml`. Only deployment-wide settings are read from
+   the file or environment on startup.
+
+3. **Enable Debug Mode**
    ```yaml
    logging:
      level: debug
-     format: text  # For more human-readable output
+     format: console  # json or console
    ```
 
-3. **API Endpoint Access**
+4. **API Endpoint Access**
    Ensure your AudiobookShelf token has the necessary permissions.
 
 #### Progress Not Syncing
-- Check `sync.min_progress` setting (default: 0.01 = 1%)
+- Check the profile's `minimum_progress` setting (default: 0.01 = 1%)
 - Verify incremental sync is working properly
 - Enable debug logging to see detailed progress calculations
 

@@ -1,3 +1,28 @@
+# ==============================================================================
+# Audiobookshelf-Hardcover Sync - Example configuration
+# ==============================================================================
+# The application always runs the multi-user web UI, and the web UI is the
+# primary place to configure sync. This file is optional and holds:
+#
+#   1. Deployment-wide settings (server, logging, database, authentication,
+#      paths, rate limiting, audiobookshelf.network_trust, sync.sync_interval).
+#      These are read on every start from this file and/or environment variables
+#      (environment variables override the file).
+#
+#   2. Bootstrap values for the default profile. On first start, if this file
+#      exists and no sync profiles exist yet, `audiobookshelf.url`,
+#      `audiobookshelf.token`, `hardcover.token`, and the per-profile `sync.*`
+#      options below are used to create a "Default Profile". They are read only
+#      once; manage the profile in the web UI afterwards.
+#
+# Copy this file to config.yaml to use it:
+#   cp config.example.yaml config.yaml
+# ==============================================================================
+
+# ==============================================================================
+# Deployment-wide settings (applied on every start)
+# ==============================================================================
+
 # Server configuration
 server:
   port: "8080"
@@ -11,19 +36,21 @@ rate_limit:
 
 # Logging configuration
 logging:
-  level: "info"   # debug, info, warn, error, fatal, panic
+  level: "info"     # debug, info, warn, error, fatal, panic
   format: "console" # json or console (console is more readable for development)
 
 # Audiobookshelf configuration
 audiobookshelf:
+  # URL of the default profile (required at startup)
   url: "https://your-audiobookshelf-instance.com"
-  token: "your-audiobookshelf-token"
   # Deployment-wide destination policy: allow_private (default; LAN, Docker,
   # loopback, HTTP or HTTPS) or public_only (public addresses over HTTPS only)
   network_trust: "allow_private"
-  # Audnexus region for non-US Audible ASIN lookups (ca, uk, au, de, fr, us)
+  # Audnexus region documented values: us, ca, uk, au, de, fr, es, in, it, jp
   # Leave empty for default behavior (no region filter)
   audnexus_region: ""
+  # Optional: seeds the default profile on first start (migration)
+  token: "your-audiobookshelf-token"
 
 # Hardcover configuration
 hardcover:
@@ -31,70 +58,155 @@ hardcover:
   # Defaults to the official endpoint: https://api.hardcover.app/v1/graphql
   # Override via HARDCOVER_BASE_URL or this setting if self-hosting becomes available
   base_url: ""
+  # Optional: seeds the default profile on first start (migration)
   token: "your-hardcover-token"
 
-# DEPRECATED: App configuration (use sync.* instead)
-# The following app.* settings are deprecated and will be removed in a future version.
-# Please migrate to the sync.* settings below.
-# app:
-#   sync_interval: "1h"           # Use sync.sync_interval
-#   minimum_progress: 0.01        # Use sync.minimum_progress
-#   sync_want_to_read: true       # Use sync.sync_want_to_read
-#   sync_owned: false             # Use sync.sync_owned
-#   dry_run: false                # Use sync.dry_run
+# Database configuration
+# Supports SQLite (default), PostgreSQL, MySQL/MariaDB with automatic fallback
+database:
+  # Database type: sqlite, postgresql, mysql, mariadb
+  type: "sqlite"
 
-# Sync configuration
+  # Number of terminal sync reports retained per profile (default: 10)
+  sync_run_report_retention: 10
+
+  # SQLite configuration (default)
+  path: ""  # Uses default path if empty: ./data/database.db
+
+  # PostgreSQL configuration (uncomment and configure for PostgreSQL)
+  # host: "localhost"
+  # port: 5432
+  # name: "audiobookshelf_sync"
+  # user: "sync_user"
+  # password: ""  # Use environment variable DATABASE_PASSWORD for security
+  # ssl_mode: "prefer"  # disable, allow, prefer, require, verify-ca, verify-full
+
+  # MySQL/MariaDB configuration (uncomment and configure for MySQL)
+  # host: "localhost"
+  # port: 3306
+  # name: "audiobookshelf_sync"
+  # user: "sync_user"
+  # password: ""  # Use environment variable DATABASE_PASSWORD for security
+
+  # Connection pool settings (for PostgreSQL and MySQL)
+  connection_pool:
+    max_open_conns: 25      # Maximum number of open connections
+    max_idle_conns: 5       # Maximum number of idle connections
+    conn_max_lifetime: 60   # Connection lifetime in minutes
+
+# Authentication Configuration
+# Configure web UI authentication and user management
+authentication:
+  # Enable authentication system (default: false)
+  # When disabled, the web UI is accessible without login
+  enabled: false
+
+  # Session configuration
+  session:
+    # Secret for signing cookies (auto-generated if empty)
+    # Use a strong, random secret for production
+    secret: ""
+    # Cookie name for sessions
+    cookie_name: "audiobookshelf-sync-session"
+    # Session max age in seconds (default: 86400 = 24 hours)
+    max_age: 86400
+    # Secure cookie - set to true for HTTPS deployments
+    secure: false
+    # HTTP only cookie (prevents JavaScript access)
+    http_only: true
+    # SameSite cookie policy (Strict, Lax, None)
+    same_site: "Lax"
+
+  # Default admin user (reconciled on startup when auth is enabled)
+  default_admin:
+    # Default admin username
+    username: "admin"
+    # Default admin email
+    email: "admin@localhost"
+    # Default admin password (defaults to "admin" if empty)
+    # Set AUTH_DEFAULT_ADMIN_PASSWORD in the environment, or restart the service
+    # after changing this value, to update the admin password.
+    password: ""
+
+  # Keycloak/OIDC authentication (optional)
+  keycloak:
+    # Enable Keycloak/OIDC provider
+    enabled: false
+    # OIDC issuer URL (e.g., https://keycloak.example.com/realms/myrealm)
+    issuer: ""
+    # OIDC client ID
+    client_id: ""
+    # OIDC client secret (use environment variable for security)
+    client_secret: ""
+    # Redirect URI (must match Keycloak client config)
+    redirect_uri: "http://localhost:8080/auth/callback"
+    # OIDC scopes to request
+    scopes: "openid profile email"
+    # JWT claim containing user roles
+    role_claim: "realm_access.roles"
+
+# Paths configuration
+paths:
+  data_dir: "./data"      # Base directory for application data (database, encryption keys, etc.)
+  cache_dir: "./cache"    # Directory for cache files
+  mismatch_output_dir: "./mismatches"  # Directory for mismatch reports
+
+# ==============================================================================
+# Default-profile bootstrap settings (read only while the default profile is
+# created on first start; manage these per profile in the web UI afterwards)
+# ==============================================================================
+
 sync:
+  # Global scheduler interval applied to every profile (deployment-wide)
+  sync_interval: "1h"
+
+  # Deployment-wide: preserve Hardcover "Did Not Finish" markings (default: true).
+  # Not stored per profile and not editable in the web UI.
+  preserve_dnf: true
+
   # Enable incremental sync (only process changed books)
   incremental: true
-  
-  # Path to store sync state (default: ./data/sync_state.json)
+
+  # Path to store sync state (default: <data_dir>/sync_state.json)
   state_file: "./data/sync_state.json"
-  
+
   # Minimum change in progress (seconds) to trigger an update (default: 60)
   min_change_threshold: 60
-  
-  # Sync interval (default: 1h)
-  sync_interval: "1h"
-  
+
   # Minimum progress threshold (0.0 to 1.0) - books with less progress will be skipped
   minimum_progress: 0.01
-  
+
   # Sync books with 0% progress as "Want to Read" in Hardcover
   sync_want_to_read: true
-  
+
   # Process books with 0% progress for mismatches and "want to read" status
   process_unread_books: true
-  
+
   # Mark synced books as owned in Hardcover
   sync_owned: true
+
   # Sync reading progress only from recent listening sessions. Finished, unread,
   # and stale items are reconciled for ownership without creating or changing
-  # reads. Ownership marking is unaffected. The environment value
-  # SYNC_ACTIVE_PROGRESS_ONLY and this YAML value seed the single-user profile
-  # during migration; existing profiles use their stored setting.
+  # reads. Ownership marking is unaffected.
   active_progress_only: false
+
   # Days to reuse ownership confirmations (default: 30). Set 0 to check every
-  # time ownership is processed. Environment: SYNC_OWNERSHIP_RECHECK_DAYS.
+  # time ownership is processed.
   ownership_recheck_days: 30
-  
+
   # Enable dry run mode (no changes will be made)
   dry_run: false
-  
+
   # Filter books by title for testing (regex pattern)
   test_book_filter: ""
-  
+
   # Limit number of books to process for testing (0 = no limit)
   test_book_limit: 0
-  
+
   # Include ebooks in sync (default: false)
   # When false, ebook-only Audiobookshelf items (an ebook file and no audio) are skipped
   include_ebooks: false
-  
-  # Preserve books marked as "Did Not Finish" in Hardcover (default: true)
-  # When true, sync will skip books with DNF status to preserve the user's marking
-  preserve_dnf: true
-  
+
   # Library filtering configuration
   libraries:
     # Include only these libraries (empty = all)
@@ -117,107 +229,3 @@ sync:
     list_sources: []
     # Verified ASIN aliases: Hardcover book ID → [source ASIN, target ASIN]
     aliases: {}
-
-# Application settings (deprecated - use 'sync' section above)
-app:
-  # Deprecated: These settings are moved to the 'sync' section and will be removed in a future version
-  sync_want_to_read: true  # Deprecated: Use sync.sync_want_to_read
-  sync_owned: true        # Deprecated: Use sync.sync_owned
-  dry_run: false          # Deprecated: Use sync.dry_run
-  
-  # Filter books by title for testing (deprecated - use sync.test_book_filter)
-  test_book_filter: ""
-  
-  # Limit number of books to process for testing (deprecated - use sync.test_book_limit)
-  test_book_limit: 0
-
-# Database configuration
-# Supports SQLite (default), PostgreSQL, MySQL/MariaDB with automatic fallback
-database:
-  # Database type: sqlite, postgresql, mysql, mariadb
-  type: "sqlite"
-
-  # Number of terminal sync reports retained per profile (default: 10)
-  sync_run_report_retention: 10
-  
-  # SQLite configuration (default)
-  path: ""  # Uses default path if empty: ./data/database.db
-  
-  # PostgreSQL configuration (uncomment and configure for PostgreSQL)
-  # host: "localhost"
-  # port: 5432
-  # name: "audiobookshelf_sync"
-  # user: "sync_user"
-  # password: ""  # Use environment variable DATABASE_PASSWORD for security
-  # ssl_mode: "prefer"  # disable, allow, prefer, require, verify-ca, verify-full
-  
-  # MySQL/MariaDB configuration (uncomment and configure for MySQL)
-  # host: "localhost"
-  # port: 3306
-  # name: "audiobookshelf_sync"
-  # user: "sync_user"
-  # password: ""  # Use environment variable DATABASE_PASSWORD for security
-  
-  # Connection pool settings (for PostgreSQL and MySQL)
-  connection_pool:
-    max_open_conns: 25      # Maximum number of open connections
-    max_idle_conns: 5       # Maximum number of idle connections
-    conn_max_lifetime: 60   # Connection lifetime in minutes
-
-# Authentication Configuration
-# Configure web UI authentication and user management
-authentication:
-  # Enable authentication system (default: false)
-  # When disabled, web UI is accessible without login
-  enabled: false
-  
-  # Session configuration
-  session:
-    # Secret for signing cookies (auto-generated if empty)
-    # Use a strong, random secret for production
-    secret: ""
-    # Cookie name for sessions
-    cookie_name: "audiobookshelf-sync-session"
-    # Session max age in seconds (default: 86400 = 24 hours)
-    max_age: 86400
-    # Secure cookie - set to true for HTTPS deployments
-    secure: false
-    # HTTP only cookie (prevents JavaScript access)
-    http_only: true
-    # SameSite cookie policy (Strict, Lax, None)
-    same_site: "Lax"
-  
-  # Default admin user (created automatically if auth is enabled)
-  default_admin:
-    # Default admin username
-    username: "admin"
-    # Default admin email
-    email: "admin@localhost"
-    # Default admin password (REQUIRED if auth is enabled)
-    # Use environment variable AUTH_DEFAULT_ADMIN_PASSWORD for security
-    password: ""
-  
-  # Keycloak/OIDC authentication (optional)
-  keycloak:
-    # Enable Keycloak/OIDC provider
-    enabled: false
-    # OIDC issuer URL (e.g., https://keycloak.example.com/realms/myrealm)
-    issuer: ""
-    # OIDC client ID
-    client_id: ""
-    # OIDC client secret (use environment variable for security)
-    client_secret: ""
-    # Redirect URI (must match Keycloak client config)
-    redirect_uri: "http://localhost:8080/auth/callback"
-    # OIDC scopes to request
-    scopes: "openid profile email"
-    # JWT claim containing user roles
-    role_claim: "realm_access.roles"
-
-
-
-# Paths configuration
-paths:
-  data_dir: "./data"      # Base directory for application data (database, encryption keys, etc.)
-  cache_dir: "./cache"    # Directory for cache files
-  mismatch_output_dir: "./mismatches"  # Directory for mismatch reports
