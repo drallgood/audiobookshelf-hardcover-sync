@@ -1202,11 +1202,60 @@ func TestRankedListHTTPFixture_ExplicitEditionMismatchWithheld(t *testing.T) {
 	if target.Unmatched != 1 {
 		t.Fatalf("expected the explicit mismatch to be unmatched, got %+v", target)
 	}
+	if len(target.UnmatchedEntries) != 1 {
+		t.Fatalf("expected the report to name the unmatched row, got %+v", target.UnmatchedEntries)
+	}
+	if entry := target.UnmatchedEntries[0]; entry.HardcoverBookID != "700" || entry.HardcoverTitle != "Same Title" || entry.Reason == "" {
+		t.Fatalf("unmatched entry missing book or reason: %+v", entry)
+	}
 	if mutations := f.mutationSnapshot(); len(mutations) != 0 {
 		t.Fatalf("explicit mismatch mutated ABS: %+v", mutations)
 	}
 	rankedAssertOrder(t, "explicit mismatch withheld", f.collectionBooks("Ranked Picks"),
 		[]string{"item-existing"})
+}
+
+// TestRankedListHTTPFixture_WantToReadEditionWithMissingIdentifierResolves
+// covers the reported Want to Read gap: a selected audiobook edition that
+// carries both an ISBN-10 and an ISBN-13 against a library item that stores
+// only one ISBN form must still resolve through the identifiers that do match.
+func TestRankedListHTTPFixture_WantToReadEditionWithMissingIdentifierResolves(t *testing.T) {
+	f := newRankedFixture(t)
+	f.addItem(rankedNamedItem("item-hunger", "B07HHH7L77", "9781338334906", "The Hunger Games", "Suzanne Collins"))
+	f.setUserBooks(hardcover.UserBookRow{
+		ID:        1,
+		BookID:    88639,
+		StatusID:  1,
+		DateAdded: "2024-01-01",
+		Edition: &hardcover.UserBookEdition{
+			ASIN:            "B07HHH7L77",
+			ISBN10:          "1338334905",
+			ISBN13:          "9781338334906",
+			ReadingFormatID: 2,
+		},
+		Book: &hardcover.UserBookBook{Title: "The Hunger Games"},
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.Sync.Collections.Enabled = true
+	cfg.Sync.Collections.Targets = []config.CollectionTarget{
+		{LibraryName: "Audiobooks", CollectionName: "Want to Read"},
+	}
+
+	svc, _ := f.newService(cfg)
+	f.resetMutations()
+	result, err := svc.Sync(context.Background())
+	if err != nil {
+		t.Fatalf("both-ISBN want-to-read run: unexpected error: %v", err)
+	}
+	if result.Error != "" {
+		t.Fatalf("both-ISBN want-to-read run: unexpected result error: %s", result.Error)
+	}
+	target := rankedTargetResult(t, result, "Audiobooks/Want to Read")
+	if target.Unmatched != 0 {
+		t.Fatalf("both-ISBN want-to-read row was unmatched: %+v", target.UnmatchedEntries)
+	}
+	rankedAssertOrder(t, "both-ISBN want-to-read", f.collectionBooks("Want to Read"), []string{"item-hunger"})
 }
 
 // TestRankedListHTTPFixture_UnselectedFallbackKeepsPositionOrder mixes the

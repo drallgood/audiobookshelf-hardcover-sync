@@ -1837,6 +1837,14 @@ class SyncProfileApp {
                 }
                 html += '</div>';
             }
+            const unmatchedEntries = target.unmatched_entries || [];
+            if (unmatchedEntries.length) {
+                html += '<div style="margin-top:0.25rem;font-size:0.85em;">';
+                for (const entry of unmatchedEntries) {
+                    html += `<div>• ${this.escapeHtml(entry.hardcover_title || entry.hardcover_book_id)}: ${this.escapeHtml(entry.reason || 'unmatched')}</div>`;
+                }
+                html += '</div>';
+            }
             html += '</div>';
         }
         html += '</details>';
