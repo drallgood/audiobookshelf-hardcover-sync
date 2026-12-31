@@ -812,10 +812,29 @@ reconciled from configuration on every startup: set
 `config.yaml`) to the new value and restart the service. On startup the app
 updates the existing admin user's password hash to match the configured value.
 
+Running the binary directly:
+
 ```bash
-# Set the admin password, then restart the service
 export AUTH_DEFAULT_ADMIN_PASSWORD="a-strong-new-password"
+# then restart the service
 ```
+
+Docker Compose: the variable must reach the container, and `docker compose
+restart` reuses the existing container environment, so add it to the service and
+recreate the container:
+
+```yaml
+services:
+  audiobookshelf-hardcover-sync:
+    environment:
+      - AUTH_DEFAULT_ADMIN_PASSWORD=a-strong-new-password
+```
+
+```bash
+docker compose up -d   # recreates the container with the new environment
+```
+
+You can also place the value in an `env_file` and run `docker compose up -d`.
 
 If no password is configured, it falls back to `admin`; keep the value set (or
 sourced from a secret) so the login stays consistent across restarts. Changing
@@ -901,9 +920,12 @@ hardcover:
   # https://api.hardcover.app/v1/graphql. Can also be set via HARDCOVER_BASE_URL.
   base_url: ""
 
-# Global scheduler interval for every profile
+# Global scheduler interval and deployment-wide sync behavior
 sync:
   sync_interval: "1h"
+  # Deployment-wide: preserve Hardcover "Did Not Finish" markings. This is not
+  # stored per profile and is not editable in the web UI.
+  preserve_dnf: true
 
 # Database configuration
 database:
@@ -982,7 +1004,6 @@ sync:
   ownership_recheck_days: 30   # Reuse ownership confirmations for this many
                                # days; 0 checks every time ownership is processed
   include_ebooks: false
-  preserve_dnf: true
   dry_run: false
   test_book_filter: ""
   test_book_limit: 0

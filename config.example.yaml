@@ -160,6 +160,10 @@ sync:
   # Global scheduler interval applied to every profile (deployment-wide)
   sync_interval: "1h"
 
+  # Deployment-wide: preserve Hardcover "Did Not Finish" markings (default: true).
+  # Not stored per profile and not editable in the web UI.
+  preserve_dnf: true
+
   # Enable incremental sync (only process changed books)
   incremental: true
 
@@ -202,10 +206,6 @@ sync:
   # Include ebooks in sync (default: false)
   # When false, ebook-only Audiobookshelf items (an ebook file and no audio) are skipped
   include_ebooks: false
-
-  # Preserve books marked as "Did Not Finish" in Hardcover (default: true)
-  # When true, sync will skip books with DNF status to preserve the user's marking
-  preserve_dnf: true
 
   # Library filtering configuration
   libraries:
