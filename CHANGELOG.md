@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Collection sync matching**: a Want to Read or explicit-edition row is no longer rejected when one identifier on its selected Hardcover edition is missing from the library. Recording identifiers with no local match are ignored while the ones that do match must still agree, ISBN-10 and ISBN-13 are treated as the same book, and the collection run report now names each unmatched row with the reason it was left out. (#264)
+- **Release Docker image tag**: the GitHub Release body now advertises the image tag actually published (`X.Y.Z`), dropping the Git tag's `v` prefix that was not pullable. (#269)
 
 ## [v5.0.0] - 2026-12-19
 

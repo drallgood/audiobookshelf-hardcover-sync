@@ -229,7 +229,12 @@ jobs:
         id: get-tag
         run: |
           TAG_NAME=${GITHUB_REF#refs/tags/}
+          # Docker image tags are published without the git tag's 'v' prefix
+          # (docker/metadata-action semver pattern strips it), so advertise the
+          # same value users can actually pull.
+          IMAGE_VERSION="${TAG_NAME#v}"
           echo "tag_name=${TAG_NAME}" >> $GITHUB_OUTPUT
+          echo "image_version=${IMAGE_VERSION}" >> $GITHUB_OUTPUT
           echo "release_name=Release ${TAG_NAME}" >> $GITHUB_OUTPUT
           
       # Checkout the code to access CHANGELOG.md
@@ -258,7 +263,7 @@ jobs:
           
           Pull the Docker image:
           ```bash
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.get-tag.outputs.tag_name }}
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.get-tag.outputs.image_version }}
           ```
           
           Or use the `latest` tag for the most recent release:

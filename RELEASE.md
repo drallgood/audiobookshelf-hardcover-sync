@@ -97,11 +97,14 @@ If the automated release process fails:
 ## Docker Images
 
 Docker images are automatically built and published by GitHub Actions to:
-`ghcr.io/drallgood/audiobookshelf-hardcover-sync:vX.Y.Z`
+`ghcr.io/drallgood/audiobookshelf-hardcover-sync:X.Y.Z`
+
+Note that while the Git tag is `vX.Y.Z`, the published image tag drops the
+leading `v`, so the pullable tag is `X.Y.Z`.
 
 Users can pull the image with:
 ```bash
-docker pull ghcr.io/drallgood/audiobookshelf-hardcover-sync:vX.Y.Z
+docker pull ghcr.io/drallgood/audiobookshelf-hardcover-sync:X.Y.Z
 ```
 
 Or use the `latest` tag for the most recent release:
