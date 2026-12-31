@@ -1331,6 +1331,7 @@ func cloneCollectionResults(results []collection.TargetResult) []collection.Targ
 		cloned[i].Added = slices.Clone(result.Added)
 		cloned[i].Removed = slices.Clone(result.Removed)
 		cloned[i].OrderedIDs = slices.Clone(result.OrderedIDs)
+		cloned[i].UnmatchedEntries = slices.Clone(result.UnmatchedEntries)
 		if result.Ambiguous != nil {
 			cloned[i].Ambiguous = make([]collection.AmbiguousEntry, len(result.Ambiguous))
 			for j, entry := range result.Ambiguous {
