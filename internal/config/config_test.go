@@ -369,3 +369,55 @@ func TestActiveProgressOnlyDefaultsAndLoadsOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestPreserveDNFDefaultsAndLoadsOverrides(t *testing.T) {
+	t.Setenv("SYNC_PRESERVE_DNF", "")
+	cfg, err := LoadForTool("")
+	require.NoError(t, err)
+	assert.True(t, cfg.Sync.PreserveDNF, "DNF preservation defaults to enabled")
+
+	for _, test := range []struct {
+		name string
+		yaml string
+		env  string
+		want bool
+	}{
+		{name: "yaml explicit false", yaml: "sync:\n  preserve_dnf: false\n", want: false},
+		{name: "yaml explicit true", yaml: "sync:\n  preserve_dnf: true\n", want: true},
+		{name: "environment enables", yaml: "sync:\n  preserve_dnf: false\n", env: "true", want: true},
+		{name: "environment disables", yaml: "sync:\n  preserve_dnf: true\n", env: "false", want: false},
+		{name: "environment without config file", env: "false", want: false},
+		{name: "missing keeps default", yaml: "sync:\n  incremental: true\n", want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("SYNC_PRESERVE_DNF", test.env)
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			cfg, err := LoadForTool(path)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, cfg.Sync.PreserveDNF)
+		})
+	}
+}
+
+func TestConfigFileOmittedBooleansKeepDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("audiobookshelf:\n  url: https://abs.example\n"), 0o600))
+
+	cfg, err := LoadForTool(path)
+	require.NoError(t, err)
+	assert.True(t, cfg.Sync.Incremental, "an omitted boolean must keep its default")
+	assert.True(t, cfg.Sync.SyncWantToRead)
+	assert.True(t, cfg.Sync.ProcessUnreadBooks)
+	assert.True(t, cfg.Sync.PreserveDNF)
+	assert.True(t, cfg.Authentication.Session.HttpOnly)
+
+	require.NoError(t, os.WriteFile(path, []byte(
+		"audiobookshelf:\n  url: https://abs.example\nsync:\n  preserve_dnf: false\n  incremental: false\n",
+	), 0o600))
+	cfg, err = LoadForTool(path)
+	require.NoError(t, err)
+	assert.False(t, cfg.Sync.PreserveDNF, "an explicit false must still win")
+	assert.False(t, cfg.Sync.Incremental)
+	assert.True(t, cfg.Sync.SyncWantToRead, "other omitted booleans keep their defaults")
+}

@@ -129,6 +129,7 @@ type SyncConfigData struct {
 	OwnershipRecheckDays *int    `json:"ownership_recheck_days,omitempty"`
 	IncludeEbooks        bool    `json:"include_ebooks"`
 	DryRun               bool    `json:"dry_run"`
+	PreserveDNF          *bool   `json:"preserve_dnf,omitempty"`
 	TestBookFilter       string  `json:"test_book_filter"`
 	TestBookLimit        int     `json:"test_book_limit"`
 	AudnexusRegion       string  `json:"audnexus_region"`
@@ -231,6 +232,7 @@ func isTrackedSyncConfigField(name string) bool {
 		strings.EqualFold(name, "active_progress_only"),
 		strings.EqualFold(name, "include_ebooks"),
 		strings.EqualFold(name, "dry_run"),
+		strings.EqualFold(name, "preserve_dnf"),
 		strings.EqualFold(name, "audnexus_region"),
 		strings.EqualFold(name, "ownership_recheck_days"),
 		strings.EqualFold(name, "sync_collections"),
@@ -268,6 +270,7 @@ func (s SyncConfigData) IsEmpty() bool {
 		s.OwnershipRecheckDays == nil &&
 		!s.includeEbooksSet &&
 		!s.dryRunSet &&
+		s.PreserveDNF == nil &&
 		s.TestBookFilter == "" &&
 		s.TestBookLimit == 0 &&
 		s.AudnexusRegion == "" &&

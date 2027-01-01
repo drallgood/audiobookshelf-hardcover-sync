@@ -2605,3 +2605,56 @@ func TestProfileActiveProgressOnlyMappingAndPersistence(t *testing.T) {
 	require.False(t, service.createProfileSpecificConfig(legacyProfile).Sync.ActiveProgressOnly,
 		"a missing field must default to false")
 }
+
+func TestProfilePreserveDNFMappingPersistenceAndFallback(t *testing.T) {
+	service, _ := newStatusLookupService(t)
+	const profileID = "preserve-dnf-mapping"
+
+	preserveFalse := false
+	require.NoError(t, service.CreateProfile(
+		profileID,
+		"Preserve DNF profile",
+		"http://audiobookshelf",
+		"abs-token",
+		"hc-token",
+		database.SyncConfigData{PreserveDNF: &preserveFalse},
+	))
+	profile, err := service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.False(t, *profile.SyncConfig.PreserveDNF)
+	require.False(t, service.createProfileSpecificConfig(profile).Sync.PreserveDNF,
+		"the profile setting must reach the runtime sync config")
+
+	// An omitted field preserves the saved value.
+	require.NoError(t, service.UpdateProfileConfig(
+		profileID,
+		profile.AudiobookshelfURL,
+		profile.AudiobookshelfToken,
+		profile.HardcoverToken,
+		database.SyncConfigData{SyncOwned: true},
+	))
+	profile, err = service.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.False(t, *profile.SyncConfig.PreserveDNF, "omitted fields preserve the saved value")
+
+	// A profile with no saved value falls back to the deployment-wide setting.
+	legacyProfile := &database.ProfileWithTokens{
+		Profile:    database.SyncProfile{ID: "legacy-preserve-dnf"},
+		SyncConfig: database.SyncConfigData{},
+	}
+	service.globalConfig.Sync.PreserveDNF = false
+	require.False(t, service.createProfileSpecificConfig(legacyProfile).Sync.PreserveDNF,
+		"a profile with no saved value must fall back to the global setting")
+	service.globalConfig.Sync.PreserveDNF = true
+	require.True(t, service.createProfileSpecificConfig(legacyProfile).Sync.PreserveDNF,
+		"the fallback must track the current global setting")
+
+	// A saved profile value wins over the global fallback.
+	require.False(t, service.createProfileSpecificConfig(profile).Sync.PreserveDNF,
+		"a saved profile value must win over the global setting")
+	require.False(t, service.ProfilePreserveDNF(profile.SyncConfig))
+	require.True(t, service.ProfilePreserveDNF(database.SyncConfigData{}))
+}

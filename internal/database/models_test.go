@@ -65,3 +65,32 @@ func TestSyncConfigActiveProgressOnlyTracksPresenceAndRejectsNull(t *testing.T) 
 		`sync config field "active_progress_only" cannot be null`,
 	)
 }
+
+func TestSyncConfigPreserveDNFPresenceAndRejectsNull(t *testing.T) {
+	var legacy SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_owned":true}`), &legacy))
+	require.Nil(t, legacy.PreserveDNF, "an omitted field means the profile has no saved preference")
+
+	var explicitFalse SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"preserve_dnf":false}`), &explicitFalse))
+	require.NotNil(t, explicitFalse.PreserveDNF)
+	require.False(t, *explicitFalse.PreserveDNF)
+	require.False(t, explicitFalse.IsEmpty(), "an explicit false must count as a profile update")
+
+	var enabled SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"preserve_dnf":true}`), &enabled))
+	require.NotNil(t, enabled.PreserveDNF)
+	require.True(t, *enabled.PreserveDNF)
+
+	require.ErrorContains(t,
+		json.Unmarshal([]byte(`{"preserve_dnf":null}`), &SyncConfigData{}),
+		`sync config field "preserve_dnf" cannot be null`,
+	)
+
+	encodedFalse, err := json.Marshal(explicitFalse)
+	require.NoError(t, err)
+	require.Contains(t, string(encodedFalse), `"preserve_dnf":false`)
+	encodedLegacy, err := json.Marshal(SyncConfigData{})
+	require.NoError(t, err)
+	require.NotContains(t, string(encodedLegacy), "preserve_dnf")
+}

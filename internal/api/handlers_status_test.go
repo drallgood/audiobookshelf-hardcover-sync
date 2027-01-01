@@ -459,6 +459,7 @@ func TestUpdateProfileConfigPreservesOmittedFieldsAndRejectsNull(t *testing.T) {
 		{name: "sync owned", payload: `{"sync_config":{"sync_owned":null}}`},
 		{name: "include ebooks", payload: `{"sync_config":{"include_ebooks":null}}`},
 		{name: "dry run", payload: `{"sync_config":{"dry_run":null}}`},
+		{name: "preserve dnf", payload: `{"sync_config":{"preserve_dnf":null}}`},
 		{name: "Audnexus region", payload: `{"sync_config":{"audnexus_region":null}}`},
 	}
 	for _, test := range nullFields {
@@ -1484,4 +1485,119 @@ func TestActiveProgressOnlyProfileConfigBoundary(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, created)
 	require.True(t, created.SyncConfig.ActiveProgressOnly, "create must carry active_progress_only into the stored config")
+}
+
+func TestPreserveDNFProfileConfigBoundary(t *testing.T) {
+	fixture := newStatusServiceFixture(t, "http://hardcover.invalid")
+	const profileID = "preserve-dnf-api-profile"
+	preserveFalse := false
+	require.NoError(t, fixture.repo.CreateProfile(
+		profileID,
+		"Preserve DNF profile",
+		"http://audiobookshelf.invalid",
+		"abs-token",
+		"hardcover-token",
+		database.SyncConfigData{PreserveDNF: &preserveFalse},
+	))
+
+	handler := NewHandler(fixture.multiUser, logger.Get())
+	routes := http.NewServeMux()
+	routes.HandleFunc("PUT /api/profiles/{id}/config", handler.UpdateProfileConfig)
+
+	// An omitted field preserves the saved value.
+	omittedResponse := httptest.NewRecorder()
+	routes.ServeHTTP(omittedResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"audiobookshelf_url":"http://updated.invalid"}`),
+	))
+	require.Equal(t, http.StatusOK, omittedResponse.Code, omittedResponse.Body.String())
+	profile, err := fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.False(t, *profile.SyncConfig.PreserveDNF, "omitted fields preserve the saved value")
+
+	// An explicit true updates the saved value.
+	trueResponse := httptest.NewRecorder()
+	routes.ServeHTTP(trueResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"sync_config":{"preserve_dnf":true}}`),
+	))
+	require.Equal(t, http.StatusOK, trueResponse.Code, trueResponse.Body.String())
+	profile, err = fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.True(t, *profile.SyncConfig.PreserveDNF, "an explicit true updates the saved value")
+
+	// A null value is rejected without changing the saved value.
+	nullResponse := httptest.NewRecorder()
+	routes.ServeHTTP(nullResponse, httptest.NewRequest(
+		http.MethodPut,
+		"/api/profiles/"+profileID+"/config",
+		strings.NewReader(`{"sync_config":{"preserve_dnf":null}}`),
+	))
+	require.Equal(t, http.StatusBadRequest, nullResponse.Code, nullResponse.Body.String())
+	profile, err = fixture.multiUser.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.True(t, *profile.SyncConfig.PreserveDNF, "a rejected null must not change the saved value")
+
+	// Creating a profile carries the setting through to the stored config.
+	preserveTrue := true
+	payload, err := json.Marshal(CreateProfileRequest{
+		ID:                  "preserve-dnf-created",
+		Name:                "Preserve DNF created",
+		AudiobookshelfURL:   "http://audiobookshelf.invalid",
+		AudiobookshelfToken: "abs-token",
+		HardcoverToken:      "hardcover-token",
+		SyncConfig:          database.SyncConfigData{PreserveDNF: &preserveTrue},
+	})
+	require.NoError(t, err)
+	createResponse := httptest.NewRecorder()
+	handler.CreateProfile(createResponse, httptest.NewRequest(http.MethodPost, "/api/profiles", bytes.NewReader(payload)))
+	require.Equal(t, http.StatusOK, createResponse.Code, createResponse.Body.String())
+	created, err := fixture.multiUser.GetProfile("preserve-dnf-created")
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.NotNil(t, created.SyncConfig.PreserveDNF)
+	require.True(t, *created.SyncConfig.PreserveDNF, "create must carry preserve_dnf into the stored config")
+}
+
+func TestGetProfileReportsEffectivePreserveDNF(t *testing.T) {
+	fixture := newStatusServiceFixtureWithConfig(t, "http://hardcover.invalid", func(cfg *config.Config) {
+		cfg.Sync.PreserveDNF = false
+	})
+	const profileID = "effective-preserve-dnf-profile"
+	require.NoError(t, fixture.repo.CreateProfile(
+		profileID,
+		"Effective preserve DNF",
+		"http://audiobookshelf.invalid",
+		"abs-token",
+		"hardcover-token",
+		database.SyncConfigData{},
+	))
+
+	handler := NewHandler(fixture.multiUser, logger.Get())
+	routes := http.NewServeMux()
+	routes.HandleFunc("GET /api/profiles/{id}", handler.GetProfile)
+
+	response := httptest.NewRecorder()
+	routes.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/profiles/"+profileID, nil))
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+	var body struct {
+		Success bool `json:"success"`
+		Data    struct {
+			SyncConfig database.SyncConfigData `json:"sync_config"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.True(t, body.Success)
+	require.NotNil(t, body.Data.SyncConfig.PreserveDNF)
+	require.False(t, *body.Data.SyncConfig.PreserveDNF,
+		"the API must report the deployment-wide fallback for a profile with no saved preference")
 }

@@ -14,7 +14,12 @@ When a book is marked as DNF in Hardcover (status ID 5):
 
 ## Configuration
 
-Add to your `config.yaml`:
+`preserve_dnf` is a per-profile sync setting. Change it in the web UI
+("Preserve Hardcover \"Did Not Finish\" status") or through the profile REST API
+(`sync_config.preserve_dnf`). A profile's saved value wins; a profile with no
+saved value falls back to the deployment-wide setting.
+
+The deployment-wide setting seeds the default profile during migration:
 
 ```yaml
 sync:

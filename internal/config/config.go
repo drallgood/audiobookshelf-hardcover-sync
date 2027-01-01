@@ -362,11 +362,11 @@ func Load(configPath string) (*Config, error) {
 	fmt.Printf("Audiobookshelf:\n  url: %s\n  network_trust: %s\n  has_token: %v\n  audnexus_region: %s\n",
 		cfg.Audiobookshelf.URL, cfg.Audiobookshelf.NetworkTrust, cfg.Audiobookshelf.Token != "", cfg.Audiobookshelf.AudnexusRegion)
 	fmt.Printf("Hardcover:\n  has_token: %v\n  base_url: %s\n", cfg.Hardcover.Token != "", cfg.Hardcover.BaseURL)
-	fmt.Printf("Sync:\n  incremental: %v\n  state_file: %s\n  min_change_threshold: %d\n  sync_interval: %s\n  minimum_progress: %f\n  sync_want_to_read: %v\n  process_unread_books: %v\n  sync_owned: %v\n  active_progress_only: %v\n  ownership_recheck_days: %d\n  dry_run: %v\n  test_book_filter: %s\n  test_book_limit: %d\n  include_ebooks: %v\n",
+	fmt.Printf("Sync:\n  incremental: %v\n  state_file: %s\n  min_change_threshold: %d\n  sync_interval: %s\n  minimum_progress: %f\n  sync_want_to_read: %v\n  process_unread_books: %v\n  sync_owned: %v\n  active_progress_only: %v\n  ownership_recheck_days: %d\n  dry_run: %v\n  test_book_filter: %s\n  test_book_limit: %d\n  include_ebooks: %v\n  preserve_dnf: %v\n",
 		cfg.Sync.Incremental, cfg.Sync.StateFile, cfg.Sync.MinChangeThreshold,
 		cfg.Sync.SyncInterval, cfg.Sync.MinimumProgress, cfg.Sync.SyncWantToRead,
 		cfg.Sync.ProcessUnreadBooks, cfg.Sync.SyncOwned, cfg.Sync.ActiveProgressOnly, cfg.Sync.OwnershipRecheckDays, cfg.Sync.DryRun,
-		cfg.Sync.TestBookFilter, cfg.Sync.TestBookLimit, cfg.Sync.IncludeEbooks)
+		cfg.Sync.TestBookFilter, cfg.Sync.TestBookLimit, cfg.Sync.IncludeEbooks, cfg.Sync.PreserveDNF)
 	fmt.Printf("Rate Limiting:\n  rate: %s\n  max_concurrent: %d\n",
 		cfg.RateLimit.Rate, cfg.RateLimit.MaxConcurrent)
 	fmt.Printf("Logging:\n  level: %s\n  format: %s\n",
@@ -426,7 +426,12 @@ func loadLayers(configPath string, requireFile bool) (*Config, error) {
 		case err != nil:
 			return nil, fmt.Errorf("failed to read config file: %w", err)
 		default:
-			fileCfg := &Config{}
+			// Start the file overlay from the defaults so keys the YAML file
+			// omits keep their default value. mergeValues copies every bool
+			// unconditionally so an explicit false can win, which would reset
+			// omitted booleans to false if the overlay started from a zero
+			// Config.
+			fileCfg := DefaultConfig()
 			if err := yaml.Unmarshal(data, fileCfg); err != nil {
 				return nil, fmt.Errorf("failed to parse config file: %w", err)
 			}
@@ -759,6 +764,11 @@ func loadFromEnv(cfg *Config) {
 	if activeProgressOnly := os.Getenv("SYNC_ACTIVE_PROGRESS_ONLY"); activeProgressOnly != "" {
 		if b, err := strconv.ParseBool(activeProgressOnly); err == nil {
 			cfg.Sync.ActiveProgressOnly = b
+		}
+	}
+	if preserveDNF := os.Getenv("SYNC_PRESERVE_DNF"); preserveDNF != "" {
+		if b, err := strconv.ParseBool(preserveDNF); err == nil {
+			cfg.Sync.PreserveDNF = b
 		}
 	}
 	if dryRun := os.Getenv("DRY_RUN"); dryRun != "" {

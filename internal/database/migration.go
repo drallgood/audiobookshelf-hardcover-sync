@@ -115,6 +115,7 @@ func (m *MigrationManager) MigrateFromSingleUserConfig(configPath string) error 
 		ActiveProgressOnly:    cfg.Sync.ActiveProgressOnly,
 		IncludeEbooks:         cfg.Sync.IncludeEbooks,
 		DryRun:                cfg.Sync.DryRun,
+		PreserveDNF:           &cfg.Sync.PreserveDNF,
 		TestBookFilter:        cfg.Sync.TestBookFilter,
 		TestBookLimit:         cfg.Sync.TestBookLimit,
 		SyncCollections:       cfg.Sync.Collections.Enabled || cfg.Sync.Collections.Only,

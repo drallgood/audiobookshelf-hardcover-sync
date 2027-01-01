@@ -886,6 +886,9 @@ func (r *Repository) UpdateUserConfig(profileID, audiobookshelfURL, audiobookshe
 		if syncConfig.dryRunSet || syncConfig.DryRun {
 			finalSyncConfig.DryRun = syncConfig.DryRun
 		}
+		if syncConfig.PreserveDNF != nil {
+			finalSyncConfig.PreserveDNF = syncConfig.PreserveDNF
+		}
 		if syncConfig.TestBookFilter != "" {
 			finalSyncConfig.TestBookFilter = syncConfig.TestBookFilter
 		}

@@ -227,6 +227,14 @@ func (h *Handler) buildProfileResponse(p *database.ProfileWithTokens) map[string
 	if prof.SyncState != nil && prof.SyncState.LastSuccessfulAt != nil {
 		lastSuccessful = prof.SyncState.LastSuccessfulAt
 	}
+	// Report the effective DNF-preservation value so the web UI reflects the
+	// deployment-wide fallback for a profile with no saved preference. Saving
+	// the form then stores the value the profile was already using.
+	syncConfig := p.SyncConfig
+	if syncConfig.PreserveDNF == nil && h.multiUserService != nil {
+		effective := h.multiUserService.ProfilePreserveDNF(syncConfig)
+		syncConfig.PreserveDNF = &effective
+	}
 	response := map[string]interface{}{
 		"profile": map[string]interface{}{
 			"id":                 prof.ID,
@@ -237,7 +245,7 @@ func (h *Handler) buildProfileResponse(p *database.ProfileWithTokens) map[string
 			"last_successful_at": lastSuccessful,
 		},
 		"audiobookshelf_url": p.AudiobookshelfURL,
-		"sync_config":        p.SyncConfig,
+		"sync_config":        syncConfig,
 	}
 	return response
 }
