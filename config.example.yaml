@@ -160,8 +160,9 @@ sync:
   # Global scheduler interval applied to every profile (deployment-wide)
   sync_interval: "1h"
 
-  # Deployment-wide: preserve Hardcover "Did Not Finish" markings (default: true).
-  # Not stored per profile and not editable in the web UI.
+  # Deployment-wide fallback for Hardcover "Did Not Finish" preservation
+  # (default: true). Set it per profile in the web UI; profiles with no saved
+  # value fall back to this.
   preserve_dnf: true
 
   # Enable incremental sync (only process changed books)

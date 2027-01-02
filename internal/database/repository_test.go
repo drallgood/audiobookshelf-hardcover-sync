@@ -533,3 +533,41 @@ func TestUpdateUserConfigPreservesAndClearsActiveProgressOnly(t *testing.T) {
 		`sync config field "active_progress_only" cannot be null`,
 	)
 }
+
+func TestUpdateUserConfigPreservesAndClearsPreserveDNF(t *testing.T) {
+	repo := newRepositoryWithEncryptionForTest(t)
+	profileID := "preserve-dnf-settings"
+	preserveFalse := false
+	require.NoError(t, repo.CreateProfile(
+		profileID, "Preserve DNF settings", "http://audiobookshelf.invalid", "abs-token", "hc-token",
+		SyncConfigData{PreserveDNF: &preserveFalse},
+	))
+
+	// An omitted field must retain its stored value.
+	var partialUpdate SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"sync_owned":true}`), &partialUpdate))
+	require.NoError(t, repo.UpdateUserConfig(profileID, "http://audiobookshelf.invalid", "", "", partialUpdate))
+	profile, err := repo.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.False(t, *profile.SyncConfig.PreserveDNF, "an omitted field must retain its stored value")
+	require.True(t, profile.SyncConfig.SyncOwned)
+
+	// An explicit true must overwrite the stored value.
+	var enableRequest SyncConfigData
+	require.NoError(t, json.Unmarshal([]byte(`{"preserve_dnf":true}`), &enableRequest))
+	require.NoError(t, repo.UpdateUserConfig(profileID, "http://audiobookshelf.invalid", "", "", enableRequest))
+	profile, err = repo.GetProfile(profileID)
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.True(t, *profile.SyncConfig.PreserveDNF, "an explicit true must overwrite the stored value")
+
+	// A null value must be rejected at the JSON boundary.
+	var nullUpdate SyncConfigData
+	require.ErrorContains(t,
+		json.Unmarshal([]byte(`{"preserve_dnf":null}`), &nullUpdate),
+		`sync config field "preserve_dnf" cannot be null`,
+	)
+}

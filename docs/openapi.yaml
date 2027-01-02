@@ -274,6 +274,18 @@ components:
           type: boolean
           description: An explicit `false` disables dry run; omission from a partial update preserves the saved value.
           example: false
+        preserve_dnf:
+          type: boolean
+          description: >-
+            Protect Hardcover "Did Not Finish" markings from sync updates.
+            A profile's saved value wins; when the profile has no saved value,
+            sync falls back to the deployment-wide `sync.preserve_dnf`, and
+            profile responses report that effective value. The
+            YAML or environment value seeds the single-user profile during
+            migration; existing profiles without a saved value keep falling back
+            to the global setting. An explicit `false` disables it; omission
+            from a partial update preserves the saved value.
+          example: true
         test_book_filter:
           type: string
         test_book_limit:
@@ -1399,8 +1411,8 @@ paths:
                 `sync_config.audnexus_region` preserves `sync_config.dry_run`.
                 Sending `null` for `incremental`, `sync_want_to_read`,
                 `process_unread_books`, `sync_owned`, `active_progress_only`,
-                `include_ebooks`, `dry_run`, or `audnexus_region` is rejected
-                with HTTP 400.
+                `include_ebooks`, `dry_run`, `preserve_dnf`, or
+                `audnexus_region` is rejected with HTTP 400.
               properties:
                 audiobookshelf_url:
                   type: string

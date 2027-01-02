@@ -147,6 +147,14 @@
                     </div>
 
                     <div class="form-group">
+                        <label>
+                            <input type="checkbox" id="preserve-dnf" name="preserve_dnf" checked>
+                            Preserve Hardcover "Did Not Finish" status
+                        </label>
+                        <small>Skip sync updates for books marked as DNF in Hardcover.</small>
+                    </div>
+
+                    <div class="form-group">
                         <label for="ownership-recheck-days">Ownership recheck interval (days)</label>
                         <input type="number" id="ownership-recheck-days" name="ownership_recheck_days" min="0" max="106751" step="1" value="30" required>
                         <small>Reuse ownership confirmations for this many days. Use 0 to check every time ownership is processed. Default: 30.</small>
@@ -307,6 +315,14 @@
                             Only sync active reading progress
                         </label>
                         <small>Sync progress only from recent listening sessions. Ownership marking is not affected.</small>
+                    </div>
+
+                    <div class="form-group">
+                        <label>
+                            <input type="checkbox" id="edit-preserve-dnf" name="preserve_dnf" checked>
+                            Preserve Hardcover "Did Not Finish" status
+                        </label>
+                        <small>Skip sync updates for books marked as DNF in Hardcover.</small>
                     </div>
 
                     <div class="form-group">

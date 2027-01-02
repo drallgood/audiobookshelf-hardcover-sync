@@ -32,6 +32,11 @@ type routeTestFixture struct {
 
 func newRouteTestFixture(t *testing.T, authEnabled bool) *routeTestFixture {
 	t.Helper()
+	return newRouteTestFixtureConfigured(t, authEnabled, nil)
+}
+
+func newRouteTestFixtureConfigured(t *testing.T, authEnabled bool, configure func(*config.Config)) *routeTestFixture {
+	t.Helper()
 	logger.ForceSetup(logger.Config{Level: "error", Format: logger.FormatJSON, Output: io.Discard})
 
 	dataDir := t.TempDir()
@@ -46,6 +51,9 @@ func newRouteTestFixture(t *testing.T, authEnabled bool) *routeTestFixture {
 	repo := database.NewRepository(db, encryptor, logger.Get())
 	cfg := config.DefaultConfig()
 	cfg.Paths.DataDir = dataDir
+	if configure != nil {
+		configure(cfg)
+	}
 	multiUserService := multiuser.NewMultiUserService(repo, cfg, logger.Get())
 
 	authConfig := auth.DefaultAuthConfig()
@@ -68,6 +76,24 @@ func newRouteTestFixture(t *testing.T, authEnabled bool) *routeTestFixture {
 func TestServerWriteTimeoutCoversEditionCreateBudget(t *testing.T) {
 	fixture := newRouteTestFixture(t, false)
 	require.Greater(t, fixture.server.server.WriteTimeout, 65*time.Second)
+}
+
+func TestAuthMeReportsDeploymentPreserveDNFDefault(t *testing.T) {
+	fixture := newRouteTestFixtureConfigured(t, false, func(cfg *config.Config) {
+		cfg.Sync.PreserveDNF = false
+	})
+	response := fixture.request(http.MethodGet, "/api/auth/me", nil)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+	var body struct {
+		Defaults struct {
+			PreserveDNF *bool `json:"preserve_dnf"`
+		} `json:"defaults"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+	require.NotNil(t, body.Defaults.PreserveDNF)
+	require.False(t, *body.Defaults.PreserveDNF,
+		"the new-profile form default must match the deployment-wide setting")
 }
 
 func (f *routeTestFixture) request(method, path string, body []byte) *httptest.ResponseRecorder {

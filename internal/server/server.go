@@ -146,6 +146,18 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	s.apiHandler.GetAllProfileStatuses(w, r)
 }
 
+// deploymentDefaultsForUI reports deployment-wide settings the web UI uses to
+// initialize the new-profile form so it matches the effective fallback value.
+func (s *Server) deploymentDefaultsForUI() map[string]interface{} {
+	preserveDNF := true
+	if s.multiUserService != nil {
+		preserveDNF = s.multiUserService.DeploymentPreserveDNF()
+	}
+	return map[string]interface{}{
+		"preserve_dnf": preserveDNF,
+	}
+}
+
 // handleAPICurrentUser handles /auth/me endpoint
 func (s *Server) handleAPICurrentUser(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -163,6 +175,7 @@ func (s *Server) handleAPICurrentUser(w http.ResponseWriter, r *http.Request) {
 			"auth_enabled":  false,
 			"authenticated": false,
 			"user":          nil,
+			"defaults":      s.deploymentDefaultsForUI(),
 		}
 		w.WriteHeader(http.StatusOK)
 		if err := json.NewEncoder(w).Encode(response); err != nil {
@@ -186,6 +199,7 @@ func (s *Server) handleAPICurrentUser(w http.ResponseWriter, r *http.Request) {
 			"auth_enabled":  true,
 			"authenticated": false,
 			"user":          nil,
+			"defaults":      s.deploymentDefaultsForUI(),
 		}
 		w.WriteHeader(http.StatusOK)
 		if err := json.NewEncoder(w).Encode(response); err != nil {
@@ -208,6 +222,7 @@ func (s *Server) handleAPICurrentUser(w http.ResponseWriter, r *http.Request) {
 			"auth_enabled":  true,
 			"authenticated": false,
 			"user":          nil,
+			"defaults":      s.deploymentDefaultsForUI(),
 		}
 		w.WriteHeader(http.StatusOK)
 		if err := json.NewEncoder(w).Encode(response); err != nil {
@@ -234,6 +249,7 @@ func (s *Server) handleAPICurrentUser(w http.ResponseWriter, r *http.Request) {
 			"role":     user.Role,
 			"provider": user.Provider,
 		},
+		"defaults": s.deploymentDefaultsForUI(),
 	}
 
 	w.WriteHeader(http.StatusOK)

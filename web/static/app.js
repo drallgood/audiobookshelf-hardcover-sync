@@ -35,6 +35,10 @@ class SyncProfileApp {
         this.refreshInterval = null;
         this.currentUser = null;
         this.authEnabled = false;
+        // Deployment-wide defaults reported by /api/auth/me, used to seed the
+        // new-profile form so it matches the effective fallback values.
+        this.deploymentPreserveDNF = true;
+        this.createDefaultsInitialized = false;
         this.hasRedirectedToLogin = false;
         this.autoRefreshEnabled = true; // Auto-refresh is enabled by default
         this.statusLoadSequence = 0;
@@ -535,7 +539,17 @@ class SyncProfileApp {
             this.loadProfiles();
         } else if (tabName === 'sync') {
             this.loadStatuses();
+        } else if (tabName === 'add-user') {
+            this.applyCreateProfileDefaults();
         }
+    }
+
+    // Seed the new-profile form's DNF checkbox from the deployment-wide value so
+    // an untouched form inherits the fallback instead of saving an override.
+    applyCreateProfileDefaults() {
+        const checkbox = document.getElementById('preserve-dnf');
+        if (!checkbox) return;
+        checkbox.checked = this.deploymentPreserveDNF !== false;
     }
 
     /**
@@ -997,6 +1011,14 @@ class SyncProfileApp {
                 this.currentUser = null;
             } else if (response.ok && data.authenticated && data.user) {
                 this.currentUser = data.user;
+            }
+            const deploymentDefaults = data && data.defaults;
+            if (deploymentDefaults && typeof deploymentDefaults.preserve_dnf === 'boolean') {
+                this.deploymentPreserveDNF = deploymentDefaults.preserve_dnf;
+                if (!this.createDefaultsInitialized) {
+                    this.createDefaultsInitialized = true;
+                    this.applyCreateProfileDefaults();
+                }
             }
             const currentUserId = this.currentUser?.id == null ? null : String(this.currentUser.id);
             const currentRole = String(this.currentUser?.role || '').trim().toLowerCase();
@@ -3385,6 +3407,7 @@ class SyncProfileApp {
                 process_unread_books: formData.get('process_unread_books') === 'on',
                 sync_owned: formData.get('sync_owned') === 'on',
                 active_progress_only: formData.get('active_progress_only') === 'on',
+                preserve_dnf: formData.get('preserve_dnf') === 'on',
                 ownership_recheck_days: Number(formData.get('ownership_recheck_days') ?? 30),
                 include_ebooks: formData.get('include_ebooks') === 'on',
                 dry_run: formData.get('dry_run') === 'on',
@@ -3415,6 +3438,7 @@ class SyncProfileApp {
             if (data.success) {
                 this.showToast('Profile created successfully!', 'success');
                 event.target.reset();
+                this.applyCreateProfileDefaults();
                 this.loadProfiles();
                 this.showTab('users');
             } else {
@@ -3514,6 +3538,7 @@ class SyncProfileApp {
         document.getElementById('edit-process-unread-books').checked = this.toBool(config.process_unread_books, true);
         document.getElementById('edit-sync-owned').checked = this.toBool(config.sync_owned, true);
         document.getElementById('edit-active-progress-only').checked = this.toBool(config.active_progress_only, false);
+        document.getElementById('edit-preserve-dnf').checked = this.toBool(config.preserve_dnf, true);
         document.getElementById('edit-ownership-recheck-days').value = config.ownership_recheck_days ?? 30;
         const includeEbooksEl = document.getElementById('edit-include-ebooks');
         if (includeEbooksEl) {
@@ -3582,6 +3607,7 @@ class SyncProfileApp {
                 process_unread_books: formData.get('process_unread_books') === 'on',
                 sync_owned: formData.get('sync_owned') === 'on',
                 active_progress_only: formData.get('active_progress_only') === 'on',
+                preserve_dnf: formData.get('preserve_dnf') === 'on',
                 ownership_recheck_days: Number(formData.get('ownership_recheck_days') ?? 30),
                 include_ebooks: formData.get('include_ebooks') === 'on',
                 dry_run: formData.get('dry_run') === 'on',

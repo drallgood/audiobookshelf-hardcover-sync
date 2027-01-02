@@ -505,6 +505,27 @@ func (s *MultiUserService) normalizeProfileAudnexusRegion(profileID, region stri
 	return normalized
 }
 
+// ProfilePreserveDNF returns the DNF-preservation preference that sync uses for
+// a profile. A profile's own saved value wins; without one, it falls back to
+// the deployment-wide sync.preserve_dnf so service-mode sync matches one-time
+// sync and migrated profiles keep their previous behavior.
+func (s *MultiUserService) ProfilePreserveDNF(syncConfig database.SyncConfigData) bool {
+	if syncConfig.PreserveDNF != nil {
+		return *syncConfig.PreserveDNF
+	}
+	if s.globalConfig == nil {
+		return true
+	}
+	return s.globalConfig.Sync.PreserveDNF
+}
+
+// DeploymentPreserveDNF returns the deployment-wide DNF-preservation value used
+// as the fallback for profiles with no saved preference and as the default the
+// web UI shows on the new-profile form.
+func (s *MultiUserService) DeploymentPreserveDNF() bool {
+	return s.ProfilePreserveDNF(database.SyncConfigData{})
+}
+
 // DeleteProfile deletes a sync profile
 func (s *MultiUserService) DeleteProfile(profileID string) error {
 	s.admissionMutex.Lock()
@@ -1839,6 +1860,7 @@ func (s *MultiUserService) createProfileSpecificConfig(profileConfig *database.P
 	config.Sync.ActiveProgressOnly = syncConfig.ActiveProgressOnly
 	config.Sync.IncludeEbooks = syncConfig.IncludeEbooks
 	config.Sync.DryRun = syncConfig.DryRun
+	config.Sync.PreserveDNF = s.ProfilePreserveDNF(syncConfig)
 	config.Sync.TestBookFilter = syncConfig.TestBookFilter
 	config.Sync.TestBookLimit = syncConfig.TestBookLimit
 	config.Sync.Collections.Enabled = syncConfig.SyncCollections || syncConfig.CollectionOnly

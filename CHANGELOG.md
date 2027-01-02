@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Per-profile DNF preservation**: `sync.preserve_dnf` is now a per-profile setting editable in the web UI ("Preserve Hardcover \"Did Not Finish\" status") and the REST API. A profile's saved value wins; profiles with no saved value fall back to the deployment-wide `sync.preserve_dnf`, which also seeds the default profile during migration. (#272)
 - **Hardcover token diagnostics in sync logs**: at sync start the multi-user service now logs whether a Hardcover token is configured and a short, non-reversible fingerprint of the token actually sent on the wire. This helps identify a stale or mismatched token (for example after a Hardcover token reset) without exposing the secret.
 
 ### Changed
@@ -17,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Per-profile DNF preservation env and UI**: `SYNC_PRESERVE_DNF` is now honored by the environment loader, profile responses report the effective `preserve_dnf` so the web UI reflects the deployment-wide fallback for a profile with no saved value, and the new-profile form seeds its DNF checkbox from that deployment-wide value so an untouched form inherits the fallback instead of saving an override. (#272)
+- **Configuration booleans**: a `config.yaml` that omits a boolean key (for example `sync.preserve_dnf` or `authentication.session.http_only`) now keeps that setting's documented default instead of resetting it to `false`. An explicit `false` in the file still wins.
 - **Collection sync matching**: a Want to Read or explicit-edition row is no longer rejected when one identifier on its selected Hardcover edition is missing from the library. Recording identifiers with no local match are ignored while the ones that do match must still agree, ISBN-10 and ISBN-13 are treated as the same book, and the collection run report now names each unmatched row with the reason it was left out. (#264)
 - **Release Docker image tag**: the GitHub Release body now advertises the image tag actually published (`X.Y.Z`), dropping the Git tag's `v` prefix that was not pullable. (#269)
 

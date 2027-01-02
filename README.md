@@ -532,6 +532,7 @@ The project follows standard Go project layout:
 - **Smart Status Management**: Automatically sets "Want to Read", "Currently Reading", and "Read" status based on progress
 - **Ownership Tracking**: Marks synced books as "owned" to distinguish from wishlist items. A confirmed result is remembered with the saved match for `sync.ownership_recheck_days` (default: 30 days; `0` checks whenever ownership is reconciled); changing the Hardcover token or loading older state requires a fresh check when ownership is next reconciled
 - **Active Progress Only** (optional): When `sync.active_progress_only` is enabled, reading progress is written only from recent listening sessions. Finished, unread, and stale items are reconciled for ownership without creating or changing reads. Set it in the profile, or enable it in the web UI as "Only sync active reading progress". `SYNC_ACTIVE_PROGRESS_ONLY` and the YAML value seed the single-user profile during migration; existing profiles use their stored setting. Ownership marking is independent of this setting.
+- **DNF Protection** (optional): When `sync.preserve_dnf` is enabled (default), books marked "Did Not Finish" in Hardcover are skipped during sync so the marking is preserved. Set it per profile in the web UI as "Preserve Hardcover \"Did Not Finish\" status". `SYNC_PRESERVE_DNF` and the YAML value seed the single-user profile during migration; profiles without a saved value fall back to the deployment-wide `sync.preserve_dnf`.
 - **Incremental Sync**: Efficient state-based syncing to only process changed books
   - Tracks sync state between runs
   - Configurable minimum change threshold
@@ -923,8 +924,8 @@ hardcover:
 # Global scheduler interval and deployment-wide sync behavior
 sync:
   sync_interval: "1h"
-  # Deployment-wide: preserve Hardcover "Did Not Finish" markings. This is not
-  # stored per profile and is not editable in the web UI.
+  # Deployment-wide fallback for Hardcover "Did Not Finish" preservation. Set it
+  # per profile in the web UI; profiles with no saved value fall back to this.
   preserve_dnf: true
 
 # Database configuration
@@ -980,7 +981,9 @@ paths:
 Per-profile settings live in the database and are managed in the web UI. In
 `config.yaml` they share the same `sync:` section as `sync_interval` above; the
 values shown here are read **only while the default profile is created on first
-start**. Change them in the web UI afterward.
+start**. Change them in the web UI afterward. Only include the keys you want to
+set: an omitted key keeps its documented default, while an explicit `false`
+still disables a setting that defaults to `true`.
 
 ```yaml
 audiobookshelf:
@@ -1116,6 +1119,7 @@ hardcover:
 | `SYNC_INTERVAL` | Time between automatic syncs | `sync.sync_interval` | Legacy alias |
 | `SYNC_OWNERSHIP_RECHECK_DAYS` | Days to reuse ownership confirmations (default: 30; 0 disables reuse) | `sync.ownership_recheck_days` | Seeds the default profile during migration; set per profile in the web UI |
 | `SYNC_ACTIVE_PROGRESS_ONLY` | Seed active-progress-only for the default profile during migration | `sync.active_progress_only` | Existing profiles use their saved profile value; set it in the web UI |
+| `SYNC_PRESERVE_DNF` | Preserve Hardcover "Did Not Finish" markings (default: true) | `sync.preserve_dnf` | Seeds the default profile during migration; profiles with no saved value fall back to this; set it per profile in the web UI |
 | `SYNC_INCLUDE_EBOOKS` | Include ebook-only Audiobookshelf items | `sync.include_ebooks` | Seeds the default profile during migration |
 | `SYNC_LIBRARIES_INCLUDE` | Comma-separated list of libraries to include | `sync.libraries.include` | Seeds the default profile during migration |
 | `SYNC_LIBRARIES_EXCLUDE` | Comma-separated list of libraries to exclude | `sync.libraries.exclude` | Seeds the default profile during migration |

@@ -113,3 +113,28 @@ sync:
 	require.True(t, profile.SyncConfig.ActiveProgressOnly,
 		"the legacy active_progress_only setting must be carried into the default profile")
 }
+
+func TestMigrateFromSingleUserConfigCarriesPreserveDNF(t *testing.T) {
+	t.Setenv("SYNC_PRESERVE_DNF", "")
+	repo := newRepositoryWithEncryptionForTest(t)
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(`
+server:
+  enable_web_ui: true
+audiobookshelf:
+  url: "http://audiobookshelf.invalid"
+  token: "abs-token"
+hardcover:
+  token: "hc-token"
+sync:
+  preserve_dnf: false
+`), 0o600))
+
+	require.NoError(t, NewMigrationManager(repo, logger.Get()).MigrateFromSingleUserConfig(configPath))
+	profile, err := repo.GetProfile("default")
+	require.NoError(t, err)
+	require.NotNil(t, profile)
+	require.NotNil(t, profile.SyncConfig.PreserveDNF)
+	require.False(t, *profile.SyncConfig.PreserveDNF,
+		"the legacy preserve_dnf setting must be carried into the default profile")
+}
