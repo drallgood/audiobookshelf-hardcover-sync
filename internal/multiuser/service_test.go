@@ -2646,9 +2646,13 @@ func TestProfilePreserveDNFMappingPersistenceAndFallback(t *testing.T) {
 		SyncConfig: database.SyncConfigData{},
 	}
 	service.globalConfig.Sync.PreserveDNF = false
+	require.False(t, service.DeploymentPreserveDNF(),
+		"the deployment default must track the global setting")
 	require.False(t, service.createProfileSpecificConfig(legacyProfile).Sync.PreserveDNF,
 		"a profile with no saved value must fall back to the global setting")
 	service.globalConfig.Sync.PreserveDNF = true
+	require.True(t, service.DeploymentPreserveDNF(),
+		"the deployment default must track the global setting")
 	require.True(t, service.createProfileSpecificConfig(legacyProfile).Sync.PreserveDNF,
 		"the fallback must track the current global setting")
 

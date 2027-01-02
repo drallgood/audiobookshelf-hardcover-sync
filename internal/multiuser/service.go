@@ -519,6 +519,13 @@ func (s *MultiUserService) ProfilePreserveDNF(syncConfig database.SyncConfigData
 	return s.globalConfig.Sync.PreserveDNF
 }
 
+// DeploymentPreserveDNF returns the deployment-wide DNF-preservation value used
+// as the fallback for profiles with no saved preference and as the default the
+// web UI shows on the new-profile form.
+func (s *MultiUserService) DeploymentPreserveDNF() bool {
+	return s.ProfilePreserveDNF(database.SyncConfigData{})
+}
+
 // DeleteProfile deletes a sync profile
 func (s *MultiUserService) DeleteProfile(profileID string) error {
 	s.admissionMutex.Lock()

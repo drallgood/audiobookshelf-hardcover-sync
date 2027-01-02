@@ -3461,6 +3461,30 @@ test('profile edit hydrates the preserve-dnf checkbox', () => {
     }
 });
 
+test('new-profile form seeds preserve-dnf from the deployment default', () => {
+    const previousDocument = global.document;
+    const fields = new Map();
+    global.document = {
+        getElementById(id) {
+            if (!fields.has(id)) fields.set(id, { style: {} });
+            return fields.get(id);
+        }
+    };
+    try {
+        const app = createApp();
+        app.deploymentPreserveDNF = false;
+        app.applyCreateProfileDefaults();
+        assert.equal(fields.get('preserve-dnf').checked, false,
+            'a disabled deployment default must uncheck the new-profile box');
+
+        app.deploymentPreserveDNF = true;
+        app.applyCreateProfileDefaults();
+        assert.equal(fields.get('preserve-dnf').checked, true);
+    } finally {
+        global.document = previousDocument;
+    }
+});
+
 test('profile create and update submit the selected ownership interval, including zero', async () => {
     const previousFormData = global.FormData;
     const previousFetch = global.fetch;
